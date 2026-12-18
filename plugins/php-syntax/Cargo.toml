@@ -1,0 +1,15 @@
+[package]
+name = "php-syntax"
+version = "0.1.0"
+edition = "2021"
+description = "PHP lint and Blade directive checks"
+license = "MIT"
+publish = false
+
+[lib]
+name = "php_syntax"
+crate-type = ["cdylib"]
+
+[dependencies]
+highlight = { path = "../../highlight" }
+plugin-api = { path = "../../plugin-api" }

@@ -1,0 +1,432 @@
+﻿<#
+.SYNOPSIS
+    Локальная инкрементальная сборка Rust IDE (без выкладки куда-либо).
+
+.DESCRIPTION
+    Считает SHA-256 исходников в `.build-state.json`.
+    Каталоги `target` и `.git`, а также готовые копии
+    `plugins\php_syntax.dll` и `plugins\php_highlight.dll` в хеш не входят.
+    Если исходники изменились (или передан -ForceAll), запускает
+    `cargo build --release` в каталоге проекта. Плагины в `plugins` кладёт
+    сам `build.rs`; скрипт только проверяет, что обе DLL на месте.
+
+    Языковой сервер PHPantom (автодополнение, ошибки в коде) собирается
+    отдельно в `servers\phpantom_lsp.exe`: один раз, и снова только при
+    смене версии. Без него IDE работает в базовом режиме.
+
+    Языковые пакеты (Python, JavaScript, JSON, ...) собираются из
+    `language-pack\packs\<id>` в `languages\<id>`: грамматика `grammar.dll`,
+    `package.json` и `highlights.scm`. Грамматика пересобирается, только
+    если изменился `language-pack\Cargo.toml` или `src\lib.rs`.
+
+.EXAMPLE
+    .\build.ps1                # Собрать release, только если исходники изменились
+    .\build.ps1 -DryRun        # Показать изменения, ничего не собирать
+    .\build.ps1 -Init          # Запомнить текущие исходники и выйти
+    .\build.ps1 -ForceAll      # Пересобрать release, даже если хеши совпали
+    .\build.ps1 -SkipServer    # Не трогать языковой сервер
+    .\build.ps1 -SkipLanguages # Не трогать языковые пакеты
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$Init,
+    [switch]$DryRun,
+    [switch]$ForceAll,
+    [switch]$SkipServer,
+    [switch]$SkipLanguages
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# ==============================================================================
+# ПУТИ И ИСКЛЮЧЕНИЯ
+# ==============================================================================
+$ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$StateFile   = Join-Path $ProjectRoot '.build-state.json'
+$PluginsDir  = Join-Path $ProjectRoot 'plugins'
+$ServersDir  = Join-Path $ProjectRoot 'servers'
+$PackSrcDir  = Join-Path $ProjectRoot 'language-pack'
+$LanguagesDir = Join-Path $ProjectRoot 'languages'
+$ModulesDir  = Join-Path $ProjectRoot 'modules'
+
+# Языковой сервер PHP: PHPantom (MIT), собирается из crates.io.
+$PhpantomVersion = '1.1.0'
+$PhpantomMinRust = [version]'1.99'
+
+# Имена каталогов, которые не обходим (на любом уровне вложенности).
+$ExcludedDirNames = @('target', '.git', 'servers', 'languages', 'modules')
+
+# Префиксы каталогов верхнего уровня, которые не обходим (резервные копии).
+$ExcludedDirPrefixes = @('_backup')
+
+# Готовые копии плагинов и сам файл состояния — не исходники.
+$ExcludedRelFiles = @(
+    '.build-state.json',
+    'plugins/php_syntax.dll',
+    'plugins/php_highlight.dll'
+)
+
+$PluginDlls = @('php_syntax.dll', 'php_highlight.dll')
+# Модули грузятся только при использовании функции (Xdebug, логи, БД); кладёт их тоже build.rs.
+$ModuleDlls = @('xdebug.dll', 'laravel_log.dll', 'db.dll')
+
+# ==============================================================================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ==============================================================================
+function Write-Step([string]$Message) {
+    Write-Host ""
+    Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+function Should-ExcludeDir([string]$RelUnixPath) {
+    if ([string]::IsNullOrEmpty($RelUnixPath)) {
+        return $false
+    }
+    foreach ($prefix in $ExcludedDirPrefixes) {
+        if ($RelUnixPath.StartsWith($prefix)) {
+            return $true
+        }
+    }
+    foreach ($part in ($RelUnixPath -split '/')) {
+        foreach ($name in $ExcludedDirNames) {
+            if ($part -eq $name) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Should-ExcludeFile([string]$RelUnixPath) {
+    # Старые копии плагинов, отодвинутые build.rs, пока IDE была запущена.
+    if ($RelUnixPath -like 'plugins/*.locked-*') {
+        return $true
+    }
+    foreach ($name in $ExcludedRelFiles) {
+        if ($RelUnixPath -eq $name) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Scan-ProjectFiles {
+    $result = @{}
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+
+    try {
+        if (-not (Test-Path -LiteralPath $ProjectRoot)) {
+            throw "Каталог проекта не найден: $ProjectRoot"
+        }
+
+        $baseFull = (Resolve-Path -LiteralPath $ProjectRoot).Path.TrimEnd('\', '/')
+        $queue = New-Object System.Collections.Generic.Queue[string]
+        $queue.Enqueue($baseFull)
+
+        while ($queue.Count -gt 0) {
+            $currentDir = $queue.Dequeue()
+
+            try {
+                $dirInfo = New-Object System.IO.DirectoryInfo($currentDir)
+                if (($dirInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    continue
+                }
+
+                foreach ($subDir in $dirInfo.GetDirectories()) {
+                    if (($subDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        continue
+                    }
+                    $relDir = $subDir.FullName.Substring($baseFull.Length).TrimStart('\', '/') -replace '\\', '/'
+                    if (Should-ExcludeDir $relDir) {
+                        continue
+                    }
+                    $queue.Enqueue($subDir.FullName)
+                }
+
+                foreach ($file in $dirInfo.GetFiles()) {
+                    if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        continue
+                    }
+                    $relFile = $file.FullName.Substring($baseFull.Length).TrimStart('\', '/') -replace '\\', '/'
+                    if (Should-ExcludeFile $relFile) {
+                        continue
+                    }
+
+                    $stream = [System.IO.File]::OpenRead($file.FullName)
+                    try {
+                        $hashBytes = $sha256.ComputeHash($stream)
+                    } finally {
+                        $stream.Dispose()
+                    }
+                    $hash = [System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant()
+                    $result[$relFile] = @{
+                        Hash     = $hash
+                        FullPath = $file.FullName
+                        Size     = $file.Length
+                    }
+                }
+            } catch {
+                Write-Warning "Пропущен недоступный путь: $currentDir ($($_.Exception.Message))"
+            }
+        }
+    } finally {
+        $sha256.Dispose()
+    }
+
+    return $result
+}
+
+function Load-State {
+    if (-not (Test-Path -LiteralPath $StateFile)) {
+        return @{}
+    }
+    $raw = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        return @{}
+    }
+    $parsed = $raw | ConvertFrom-Json
+    $map = @{}
+    if ($parsed -and $parsed.files) {
+        foreach ($prop in $parsed.files.PSObject.Properties) {
+            $map[$prop.Name] = [string]$prop.Value
+        }
+    }
+    return $map
+}
+
+function Save-State([hashtable]$CurrentFiles) {
+    $filesOrdered = [ordered]@{}
+    foreach ($key in ($CurrentFiles.Keys | Sort-Object)) {
+        $filesOrdered[$key] = $CurrentFiles[$key].Hash
+    }
+    $payload = [ordered]@{
+        updated_at = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
+        file_count = $filesOrdered.Count
+        files      = $filesOrdered
+    }
+    $json = $payload | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($StateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Assert-PluginDlls {
+    # build.rs копирует плагины в plugins при release-сборке. Здесь только проверка.
+    foreach ($name in $PluginDlls) {
+        $path = Join-Path $PluginsDir $name
+        if (-not (Test-Path -LiteralPath $path)) {
+            throw "После сборки нет $path. Проверьте вывод cargo выше."
+        }
+        Write-Host "  $name -> $path" -ForegroundColor Gray
+    }
+    foreach ($name in $ModuleDlls) {
+        $path = Join-Path $ModulesDir $name
+        if (-not (Test-Path -LiteralPath $path)) {
+            throw "После сборки нет $path. Проверьте вывод cargo выше."
+        }
+        Write-Host "  $name -> $path" -ForegroundColor Gray
+    }
+}
+
+function Ensure-LanguageServer {
+    # Собирает PHPantom в servers\, если его нет или версия не та.
+    # Любая неудача — предупреждение, а не ошибка: IDE работает и без сервера.
+    $exe    = Join-Path $ServersDir 'phpantom_lsp.exe'
+    $marker = Join-Path $ServersDir 'phpantom_lsp.version'
+    if ((Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $marker) -and
+        ((Get-Content -LiteralPath $marker -Raw).Trim() -eq $PhpantomVersion)) {
+        Write-Host "Языковой сервер PHPantom $PhpantomVersion уже собран." -ForegroundColor Gray
+        return
+    }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-Host "cargo не найден — языковой сервер пропущен, IDE будет в базовом режиме." -ForegroundColor Yellow
+        return
+    }
+    Push-Location $ProjectRoot
+    try {
+        $rustc = (& rustc --version) -replace '^rustc (\d+\.\d+).*$', '$1'
+    } finally {
+        Pop-Location
+    }
+    if ([version]$rustc -lt $PhpantomMinRust) {
+        Write-Host "PHPantom $PhpantomVersion требует Rust $PhpantomMinRust+, установлен $rustc." -ForegroundColor Yellow
+        Write-Host "  Выполните 'rustup update' и запустите сборку снова. Пока IDE будет в базовом режиме." -ForegroundColor Yellow
+        return
+    }
+    Write-Step "Сборка языкового сервера PHPantom $PhpantomVersion (первый раз ~10 минут)..."
+    $buildRoot = Join-Path $ProjectRoot 'target\servers'
+    Push-Location $ProjectRoot
+    try {
+        & cargo install phpantom_lsp --version "=$PhpantomVersion" --locked --root $buildRoot
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Сборка PHPantom не удалась (код $LASTEXITCODE). IDE будет в базовом режиме." -ForegroundColor Yellow
+            return
+        }
+    } finally {
+        Pop-Location
+    }
+    New-Item -ItemType Directory -Force -Path $ServersDir | Out-Null
+    Copy-Item -LiteralPath (Join-Path $buildRoot 'bin\phpantom_lsp.exe') -Destination $exe -Force
+    Set-Content -LiteralPath $marker -Value $PhpantomVersion -Encoding ASCII
+    Write-Host "  phpantom_lsp.exe -> $exe" -ForegroundColor Gray
+}
+
+function Get-TextHash([string[]]$Paths) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = New-Object System.Collections.Generic.List[byte]
+        foreach ($path in $Paths) {
+            $bytes.AddRange([System.IO.File]::ReadAllBytes($path))
+        }
+        $hash = $sha256.ComputeHash($bytes.ToArray())
+        return [System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
+function Ensure-LanguagePackages {
+    # Собирает languages\<id>\ из language-pack\packs\<id>\.
+    # Неудача одного пакета — предупреждение: IDE откроет файл без подсветки.
+    $packsDir = Join-Path $PackSrcDir 'packs'
+    if (-not (Test-Path -LiteralPath $packsDir)) {
+        return
+    }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-Host "cargo не найден — языковые пакеты пропущены." -ForegroundColor Yellow
+        return
+    }
+    $stamp = Get-TextHash @(
+        (Join-Path $PackSrcDir 'Cargo.toml'),
+        (Join-Path $PackSrcDir 'src\lib.rs')
+    )
+    $manifest = Join-Path $PackSrcDir 'Cargo.toml'
+    $built = Join-Path $PackSrcDir 'target\release\language_pack.dll'
+    foreach ($pack in (Get-ChildItem -LiteralPath $packsDir -Directory | Sort-Object Name)) {
+        $id = $pack.Name
+        $target = Join-Path $LanguagesDir $id
+        $grammar = Join-Path $target 'grammar.dll'
+        $marker = Join-Path $target '.grammar-stamp'
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        # package.json и highlights.scm копируются всегда: это секунды.
+        Copy-Item -Path (Join-Path $pack.FullName '*') -Destination $target -Force
+        if ((Test-Path -LiteralPath $grammar) -and (Test-Path -LiteralPath $marker) -and
+            ((Get-Content -LiteralPath $marker -Raw).Trim() -eq $stamp)) {
+            Write-Host "  $id — грамматика актуальна" -ForegroundColor Gray
+            continue
+        }
+        Write-Host "  $id — сборка грамматики..." -ForegroundColor Cyan
+        & cargo build --release --manifest-path $manifest --features $id
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "  $id — сборка не удалась (код $LASTEXITCODE), пакет без подсветки." -ForegroundColor Yellow
+            continue
+        }
+        Copy-Item -LiteralPath $built -Destination $grammar -Force
+        Set-Content -LiteralPath $marker -Value $stamp -Encoding ASCII
+        Write-Host "  $id -> $grammar" -ForegroundColor Gray
+    }
+}
+
+# ==============================================================================
+# ОСНОВНОЙ СЦЕНАРИЙ
+# ==============================================================================
+Write-Host "==========================================================" -ForegroundColor DarkCyan
+Write-Host "  Rust IDE — локальная сборка release (без выкладки)" -ForegroundColor Green
+Write-Host "==========================================================" -ForegroundColor DarkCyan
+
+Write-Step "Сканирование исходников..."
+$currentFiles = Scan-ProjectFiles
+Write-Host "Проиндексировано файлов: $($currentFiles.Count)" -ForegroundColor Gray
+
+if ($Init) {
+    Save-State $currentFiles
+    Write-Host ""
+    Write-Host "Готово! Текущее состояние ($($currentFiles.Count) файлов) сохранено в .build-state.json." -ForegroundColor Green
+    Write-Host "При следующем запуске build.ps1 release соберётся ТОЛЬКО если исходники изменятся." -ForegroundColor Green
+    exit 0
+}
+
+# Сервер собирается независимо от того, менялись ли исходники IDE.
+if (-not $DryRun -and -not $SkipServer) {
+    Ensure-LanguageServer
+}
+if (-not $DryRun -and -not $SkipLanguages) {
+    Write-Step "Языковые пакеты..."
+    Ensure-LanguagePackages
+}
+
+$prevState = Load-State
+if ($prevState.Count -eq 0 -and -not $ForceAll) {
+    Write-Host ""
+    Write-Host "Файл состояния .build-state.json ещё не создан." -ForegroundColor Yellow
+    Write-Host "  - Если текущие исходники уже собраны:  .\build.ps1 -Init" -ForegroundColor Yellow
+    Write-Host "  - Если нужно собрать release сейчас:   .\build.ps1 -ForceAll" -ForegroundColor Yellow
+    exit 1
+}
+
+$added    = New-Object System.Collections.Generic.List[string]
+$modified = New-Object System.Collections.Generic.List[string]
+$deleted  = New-Object System.Collections.Generic.List[string]
+
+foreach ($key in ($currentFiles.Keys | Sort-Object)) {
+    if ($ForceAll) {
+        $modified.Add($key)
+    } elseif (-not $prevState.ContainsKey($key)) {
+        $added.Add($key)
+    } elseif ($prevState[$key] -ne $currentFiles[$key].Hash) {
+        $modified.Add($key)
+    }
+}
+
+if (-not $ForceAll) {
+    foreach ($oldKey in ($prevState.Keys | Sort-Object)) {
+        if (-not $currentFiles.ContainsKey($oldKey)) {
+            $deleted.Add($oldKey)
+        }
+    }
+}
+
+if ($added.Count -eq 0 -and $modified.Count -eq 0 -and $deleted.Count -eq 0) {
+    Write-Host ""
+    Write-Host "Изменённых или новых файлов нет — сборка не требуется!" -ForegroundColor Green
+    exit 0
+}
+
+Write-Host ""
+Write-Host "Изменились исходники: $($added.Count + $modified.Count + $deleted.Count)" -ForegroundColor White
+foreach ($f in $added)    { Write-Host "  [+] $f" -ForegroundColor Green }
+foreach ($f in $modified) { Write-Host "  [~] $f" -ForegroundColor Yellow }
+foreach ($d in $deleted)  { Write-Host "  [-] $d" -ForegroundColor DarkYellow }
+
+Write-Host ""
+Write-Host "План:" -ForegroundColor Cyan
+Write-Host "  - cargo build --release в $ProjectRoot"
+Write-Host "  - проверка php_syntax.dll и php_highlight.dll в $PluginsDir и модулей в $ModulesDir (их кладёт build.rs)"
+
+if ($DryRun) {
+    Write-Host ""
+    Write-Host "[DryRun] Сборка пропущена." -ForegroundColor Magenta
+    exit 0
+}
+
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw "Утилита 'cargo' не найдена в PATH. Установите Rust и откройте новое окно консоли."
+}
+
+Write-Step "Сборка release (cargo build --release)..."
+Push-Location $ProjectRoot
+try {
+    & cargo build --release
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build --release завершился с кодом $LASTEXITCODE."
+    }
+} finally {
+    Pop-Location
+}
+
+Write-Step "Проверка плагинов в plugins..."
+Assert-PluginDlls
+
+Save-State $currentFiles
+Write-Host ""
+Write-Host "ГОТОВО! Release собран, файл состояния .build-state.json актуализирован." -ForegroundColor Green

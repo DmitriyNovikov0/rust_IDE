@@ -1,0 +1,15 @@
+[package]
+name = "php-highlight"
+version = "0.1.0"
+edition = "2021"
+description = "PHP and Blade coloring plugin"
+license = "MIT"
+publish = false
+
+[lib]
+name = "php_highlight"
+crate-type = ["cdylib"]
+
+[dependencies]
+highlight = { path = "../../highlight" }
+plugin-api = { path = "../../plugin-api" }

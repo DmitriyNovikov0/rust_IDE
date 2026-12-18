@@ -1,0 +1,16 @@
+[package]
+name = "laravel-log"
+version = "0.1.0"
+edition = "2021"
+description = "Laravel log reader, loaded by the editor on demand"
+license = "MIT"
+publish = false
+
+[lib]
+name = "laravel_log"
+crate-type = ["cdylib"]
+
+[dependencies]
+plugin-api = { path = "../../plugin-api" }
+regex = "=1.13.2"
+serde_json = "=1.0.150"

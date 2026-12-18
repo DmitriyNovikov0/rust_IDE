@@ -1,0 +1,12 @@
+/target
+/_backup_before_refactor
+/_backup_before_fixes
+/plugins/*.dll
+/plugins/*.locked-*
+.build-state.json
+/servers/
+/languages/
+/language-pack/target/
+/modules/
+# Archives of the project are not part of it (GitHub refuses files over 100 MB)
+*.zip
