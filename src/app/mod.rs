@@ -2475,6 +2475,9 @@ impl IdeApp {
                 self.start_git_job(false, move |root| crate::git::create_branch(root, &name));
             }
             GitAction::Pull => self.start_git_job(false, crate::git::pull),
+            GitAction::Init { gitignore, commit } => {
+                self.start_git_job(false, move |root| crate::git::init(root, gitignore, commit));
+            }
             GitAction::Fetch => self.start_git_job(false, crate::git::fetch),
             GitAction::Merge(what) => {
                 self.start_git_job(false, move |root| crate::git::merge(root, &what));

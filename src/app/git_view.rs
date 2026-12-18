@@ -23,6 +23,11 @@ pub enum GitAction {
     CreateBranch(String),
     Pull,
     Fetch,
+    /// `git init` in the project folder.
+    Init {
+        gitignore: bool,
+        commit: bool,
+    },
     /// Merge a branch (or commit) into the current branch.
     Merge(String),
     FinishMerge,
@@ -72,6 +77,10 @@ pub struct CommitForm {
     pub branches: Option<Result<Branches, String>>,
     /// Name typed for a new branch.
     pub new_branch: String,
+    /// «git init» choices: no .gitignore (off by default, so one is made),
+    /// and a first commit of every file.
+    pub init_no_ignore: bool,
+    pub init_commit: bool,
     /// The open confirmation dialog.
     pub ask: Option<Ask>,
     /// `git stash list`, read with the branches.
@@ -120,6 +129,12 @@ pub fn show_git(
     let status = match status {
         None => {
             ui.label(RichText::new("Читаю git status…").color(DIM));
+            return action;
+        }
+        Some(Err(err)) if err == crate::git::NOT_A_REPO => {
+            if let Some(picked) = init_offer(ui, root, form) {
+                action = Some(picked);
+            }
             return action;
         }
         Some(Err(err)) => {
@@ -344,6 +359,62 @@ fn branch_menu(ui: &mut egui::Ui, current: &str, form: &mut CommitForm) -> Optio
             }
         },
     );
+    action
+}
+
+/// A folder without a repository: make one, with a .gitignore that keeps
+/// dependencies and `.env` out, and maybe a first commit.
+fn init_offer(ui: &mut egui::Ui, root: &Path, form: &mut CommitForm) -> Option<GitAction> {
+    let mut action = None;
+    ui.label("Эта папка ещё не под Git.");
+    ui.add_space(6.0);
+    let has_ignore = root.join(".gitignore").exists();
+    if has_ignore {
+        ui.label(RichText::new(".gitignore уже есть — он и будет действовать.").color(DIM));
+    } else {
+        let mut make = !form.init_no_ignore;
+        ui.checkbox(&mut make, "Создать .gitignore")
+            .on_hover_text(crate::git::gitignore_for(root));
+        form.init_no_ignore = !make;
+        if make {
+            ui.label(
+                RichText::new("vendor, node_modules, .env, сборки — по тому, что есть в папке")
+                    .color(DIM)
+                    .small(),
+            );
+        } else {
+            ui.label(
+                RichText::new("Без него в коммит попадут и зависимости, и .env с паролями.")
+                    .color(Color32::from_rgb(230, 160, 90))
+                    .small(),
+            );
+        }
+    }
+    ui.checkbox(
+        &mut form.init_commit,
+        "Сразу первый коммит со всеми файлами",
+    );
+    ui.add_space(6.0);
+    if ui
+        .add_enabled(
+            !form.busy,
+            egui::Button::new(RichText::new("Создать репозиторий").strong()),
+        )
+        .on_hover_text("git init в папке проекта")
+        .clicked()
+    {
+        action = Some(GitAction::Init {
+            gitignore: !form.init_no_ignore,
+            commit: form.init_commit,
+        });
+    }
+    if form.busy {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Выполняется…").color(DIM));
+        });
+    }
+    show_result(ui, form);
     action
 }
 

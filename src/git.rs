@@ -194,11 +194,122 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         if err.contains("not a git repository") {
-            return Err("Папка не под Git: нет репозитория (git init).".to_string());
+            return Err(NOT_A_REPO.to_string());
         }
         return Err(format!("git {}: {}", args.join(" "), err.trim()));
     }
     Ok(output.stdout)
+}
+
+/// The error of a folder without a repository; the Git tab offers
+/// `git init` on it.
+pub const NOT_A_REPO: &str = "Папка не под Git: нет репозитория.";
+
+/// `.gitignore` lines for what the folder holds: dependencies, builds,
+/// secrets (`.env`) and editor files.
+pub fn gitignore_for(dir: &Path) -> String {
+    let has = |name: &str| dir.join(name).exists();
+    let mut lines: Vec<&str> = Vec::new();
+    if has("composer.json") || has("artisan") {
+        lines.extend([
+            "# PHP / Laravel",
+            "/vendor/",
+            ".env",
+            ".env.backup",
+            ".env.production",
+            ".phpunit.result.cache",
+            "/storage/*.key",
+        ]);
+        if has("artisan") {
+            lines.extend(["/public/hot", "/public/storage", "/public/build/"]);
+        }
+        lines.push("");
+    }
+    if has("package.json") {
+        lines.extend([
+            "# Node",
+            "/node_modules/",
+            "npm-debug.log*",
+            "yarn-error.log",
+            "/dist/",
+            "",
+        ]);
+    }
+    if has("Cargo.toml") {
+        lines.extend(["# Rust", "/target/", ""]);
+    }
+    if has("pyproject.toml") || has("requirements.txt") || has("setup.py") {
+        lines.extend([
+            "# Python",
+            "__pycache__/",
+            "*.pyc",
+            ".venv/",
+            "venv/",
+            ".env",
+            "",
+        ]);
+    }
+    if has("go.mod") {
+        lines.extend(["# Go", "/bin/", ""]);
+    }
+    lines.extend([
+        "# Editors and systems",
+        ".idea/",
+        ".vscode/",
+        ".DS_Store",
+        "Thumbs.db",
+        "*.log",
+    ]);
+    let mut text = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in lines {
+        // `.env` comes from PHP and from Python: once.
+        if line.is_empty() || line.starts_with('#') || seen.insert(line) {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// `git init`; with `gitignore` writes one when the folder has none, and
+/// with `commit` commits every file the ignore rules let through.
+pub fn init(dir: &Path, gitignore: bool, commit: bool) -> Result<String, String> {
+    git(dir, &["init"])?;
+    let mut done = vec!["Репозиторий создан.".to_string()];
+    let ignore = dir.join(".gitignore");
+    if gitignore && !ignore.exists() {
+        std::fs::write(&ignore, gitignore_for(dir))
+            .map_err(|err| format!("Не записать .gitignore: {err}"))?;
+        done.push("Добавлен .gitignore.".to_string());
+    }
+    if commit {
+        git(dir, &["add", "-A"])?;
+        match git(dir, &["commit", "-m", "Первый коммит"]) {
+            Ok(_) => {
+                let count = git(dir, &["ls-files"])
+                    .map(|out| String::from_utf8_lossy(&out).lines().count())
+                    .unwrap_or(0);
+                done.push(format!("Первый коммит: файлов {count}."));
+            }
+            Err(err)
+                if err.contains("user.email") || err.contains("Please tell me who you are") =>
+            {
+                return Err(format!(
+                    "{} Коммит не сделан: Git не знает ваше имя и почту. Выполните в терминале:\n\
+                     git config --global user.name \"Имя\"\n\
+                     git config --global user.email \"почта@example.com\"\n\
+                     и нажмите «Закоммитить»: файлы уже отмечены.",
+                    done.join(" ")
+                ));
+            }
+            Err(err) if err.contains("nothing to commit") => {
+                done.push("Коммитить нечего: папка пуста.".to_string());
+            }
+            Err(err) => return Err(format!("{} {err}", done.join(" "))),
+        }
+    }
+    Ok(done.join(" "))
 }
 
 /// Commits `paths` (and only them) with `message`; new and deleted files
@@ -983,5 +1094,60 @@ R  app/Moved.php\0app/Old.php\0?? notes.txt\0D  gone.php\0UU merge.php\0!! vendo
             assert!(!run(&server, &["rev-parse", "--verify", "-q", "side"]));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// init with a .gitignore that keeps vendor and .env out of the first
+    /// commit — with the real `git`, when it is there.
+    #[test]
+    fn init_ignores_dependencies_and_secrets() {
+        let dir = std::env::temp_dir().join(format!("ide-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("vendor/laravel")).unwrap();
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::write(dir.join("artisan"), "<?php").unwrap();
+        std::fs::write(dir.join("composer.json"), "{}").unwrap();
+        std::fs::write(dir.join(".env"), "DB_PASSWORD=secret").unwrap();
+        std::fs::write(dir.join("vendor/laravel/x.php"), "<?php").unwrap();
+        std::fs::write(dir.join("app/User.php"), "<?php").unwrap();
+        let ignore = super::gitignore_for(&dir);
+        assert!(ignore.contains("/vendor/") && ignore.contains("\n.env\n"));
+        assert!(!ignore.contains("/target/"));
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        assert_eq!(super::status(&dir).unwrap_err(), super::NOT_A_REPO);
+        let configured = std::process::Command::new("git")
+            .args(["config", "--global", "user.email"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        match super::init(&dir, true, true) {
+            Ok(done) => {
+                assert!(
+                    done.contains(".gitignore") && done.contains("Первый коммит"),
+                    "{done}"
+                );
+                let files = super::git(&dir, &["ls-files"]).unwrap();
+                let files = String::from_utf8_lossy(&files);
+                assert!(files.contains("app/User.php") && files.contains(".gitignore"));
+                assert!(
+                    !files.contains(".env\n") && !files.contains("vendor/"),
+                    "{files}"
+                );
+            }
+            Err(err) => assert!(!configured && err.contains("user.email"), "{err}"),
+        }
+        assert!(super::status(&dir).is_ok());
+        // A second init keeps the repository and the user's .gitignore.
+        std::fs::write(dir.join(".gitignore"), "mine\n").unwrap();
+        super::init(&dir, true, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "mine\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
