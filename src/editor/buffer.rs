@@ -513,6 +513,81 @@ impl Buffer {
         self.replace_document(new_text, new_cursor, new_anchor);
     }
 
+    /// Tab over a selection, as PhpStorm: every selected line moves one
+    /// level right (blank lines stay empty), the selection moves with them.
+    /// A tab-indented block gets a tab, any other four spaces.
+    pub fn indent_lines(&mut self) {
+        self.shift_lines(true);
+    }
+
+    /// Shift+Tab: the selected lines, or the caret's line, move one level
+    /// left — a tab, or up to four spaces.
+    pub fn outdent_lines(&mut self) {
+        self.shift_lines(false);
+    }
+
+    fn shift_lines(&mut self, right: bool) {
+        let text = self.text_ref();
+        let lines = split_lines(text);
+        let (sel_start, sel_end) = self.selection();
+        let range = selected_line_range(&lines, sel_start, sel_end);
+        let lead = |line: &str| {
+            line.chars()
+                .take_while(|ch| *ch == ' ' || *ch == '\t')
+                .collect::<String>()
+        };
+        let tabs = lines[range.clone()]
+            .iter()
+            .any(|line| lead(line).starts_with('\t'));
+        let unit = if tabs { "\t" } else { "    " };
+        let mut new_lines = lines.clone();
+        // Characters added (+) or taken (-) at the start of each line.
+        let mut deltas = vec![0isize; lines.len()];
+        for index in range {
+            let line = &lines[index];
+            if right {
+                if !line.trim().is_empty() {
+                    new_lines[index] = format!("{unit}{line}");
+                    deltas[index] = unit.chars().count() as isize;
+                }
+            } else {
+                let indent = lead(line);
+                let take = if indent.starts_with('\t') {
+                    1
+                } else {
+                    indent.chars().take_while(|ch| *ch == ' ').count().min(4)
+                };
+                new_lines[index] = line.chars().skip(take).collect();
+                deltas[index] = -(take as isize);
+            }
+        }
+        let new_text = new_lines.join("\n");
+        if new_text.as_str() == text {
+            return;
+        }
+        // A position at a line's very start stays there when text is added
+        // in front, so a whole-line selection keeps covering whole lines.
+        let map = |index: usize| {
+            let starts = line_starts(&lines);
+            let line = line_at(&starts, &lines, index);
+            let col = (index - starts[line]) as isize;
+            let delta = deltas[line];
+            let col = if delta > 0 && col == 0 {
+                0
+            } else {
+                (col + delta).max(0)
+            } as usize;
+            let new_start: usize = new_lines[..line]
+                .iter()
+                .map(|line| line.chars().count() + 1)
+                .sum();
+            new_start + col.min(new_lines[line].chars().count())
+        };
+        let new_cursor = map(self.cursor);
+        let new_anchor = self.anchor.map(map).filter(|anchor| *anchor != new_cursor);
+        self.replace_document(new_text, new_cursor, new_anchor);
+    }
+
     /// Selects the character range `[start, end)` and parks the caret at `end`.
     ///
     /// Indexes count characters, not bytes. The caret is at the end so the
@@ -882,6 +957,57 @@ fn shift_col(col: usize, line: &str, prefix_delta: isize, suffix_delta: isize) -
 #[cfg(test)]
 mod edit_tests {
     use super::Buffer;
+
+    #[test]
+    fn tab_moves_selected_lines_and_shift_tab_back() {
+        let mut buffer = Buffer::open("a.php".into(), "if (x) {\na();\n\nb();\n}\n".into());
+        // Lines 1..=3 selected from their start, as a mouse drag makes it.
+        let start = buffer.line_start(1);
+        let end = buffer.line_start(4);
+        buffer.select_range(start, end);
+        buffer.indent_lines();
+        assert_eq!(buffer.text(), "if (x) {\n    a();\n\n    b();\n}\n");
+        assert_eq!(
+            buffer.selection(),
+            (buffer.line_start(1), buffer.line_start(4))
+        );
+        assert_eq!(buffer.selected_text().unwrap(), "    a();\n\n    b();\n");
+        buffer.indent_lines();
+        assert_eq!(buffer.text(), "if (x) {\n        a();\n\n        b();\n}\n");
+        buffer.outdent_lines();
+        buffer.outdent_lines();
+        buffer.outdent_lines(); // nothing left to take
+        assert_eq!(buffer.text(), "if (x) {\na();\n\nb();\n}\n");
+        assert!(buffer.undo());
+        assert_eq!(
+            buffer.text(),
+            "if (x) {\n    a();\n\n    b();\n}\n",
+            "one undo step each"
+        );
+    }
+
+    #[test]
+    fn shift_tab_without_selection_and_tab_files() {
+        let mut buffer = Buffer::open("a.go".into(), "func f() {\n\t\tx()\n}".into());
+        let line = buffer.line_start(1);
+        buffer.set_cursor(line + 3, false); // on the x
+        buffer.outdent_lines();
+        assert_eq!(buffer.text(), "func f() {\n\tx()\n}");
+        assert_eq!(buffer.cursor(), line + 2, "the caret stays on the x");
+        buffer.select_range(line, line + 4);
+        buffer.indent_lines();
+        assert_eq!(
+            buffer.text(),
+            "func f() {\n\t\tx()\n}",
+            "a tab file gets a tab"
+        );
+        // Two spaces come off whole; a partial selection inside one line
+        // moves its line too.
+        let mut buffer = Buffer::open("a.js".into(), "  a\nb".into());
+        buffer.select_range(1, 2);
+        buffer.outdent_lines();
+        assert_eq!(buffer.text(), "a\nb");
+    }
 
     #[test]
     fn breakpoints_follow_edits_undo_and_reloads() {

@@ -3407,6 +3407,12 @@ impl IdeApp {
                     self.load_search_hit(index);
                 }
                 self.open_file(path);
+                // Unpinned, the window has done its job, as in PhpStorm.
+                if self.search().is_some_and(|search| !search.pinned) {
+                    if let Some(workspace) = self.workspace.as_mut() {
+                        workspace.search = None;
+                    }
+                }
             }
             SearchAction::Close => {
                 if self.commit_search(true) {

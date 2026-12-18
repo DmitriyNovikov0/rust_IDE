@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, RichText, ScrollArea};
+use egui::{Color32, RichText, ScrollArea, Vec2};
 
 use crate::editor::{Buffer, Folding};
 use crate::fs::{
@@ -49,6 +49,12 @@ pub struct FolderSearch {
     message: String,
     open: bool,
     focus_query: bool,
+    /// Pinned, as in PhpStorm: stays open after a file is opened from it
+    /// and when another window takes the focus.
+    pub pinned: bool,
+    /// The window had the focus once: losing it after that closes an
+    /// unpinned window, but not before it ever got it.
+    had_focus: bool,
     /// Ctrl+Shift+R: show the replacement field and «Заменить все».
     replace_mode: bool,
     replacement: String,
@@ -85,6 +91,8 @@ impl FolderSearch {
             message: "Введите текст и нажмите «Искать».".to_string(),
             open: true,
             focus_query: true,
+            pinned: false,
+            had_focus: false,
             replace_mode: false,
             replacement: String::new(),
             confirming: false,
@@ -212,7 +220,9 @@ impl FolderSearch {
     }
 }
 
-/// Draws the floating search window.
+/// Draws the search in a window of its own: it can be moved outside the
+/// IDE, onto another monitor. Where the system cannot open a second window,
+/// it is drawn inside the IDE instead.
 ///
 /// `search` is borrowed for this frame only. The returned `SearchAction`
 /// is plain data the shell can run after the borrow ends.
@@ -221,31 +231,119 @@ pub fn show_search(
     search: &mut FolderSearch,
     keymap: &Keymap,
 ) -> SearchAction {
-    // Local flag: a failed save can ignore Close and the window stays next frame.
-    let mut open = true;
+    // The pin is remembered between searches and runs of the IDE.
+    let pin_id = egui::Id::new("folder-search-pinned");
+    search.pinned = ctx.data_mut(|data| *data.get_persisted_mut_or_default::<bool>(pin_id));
+    let pinned_before = search.pinned;
     let mut action = SearchAction::None;
     let title = if search.replace_mode {
         "Заменить в файлах"
     } else {
         "Искать в папке"
     };
-    let shown = egui::Window::new(title)
-        .id(egui::Id::new("folder-search"))
-        .open(&mut open)
-        .resizable(true)
-        .collapsible(false)
-        .default_width(680.0)
-        .min_width(460.0)
-        .show(ctx, |ui| {
-            action = show_search_ui(ui, search, keymap);
-        });
-    if !open {
-        return SearchAction::Close;
-    }
-    if shown.is_none() {
-        return SearchAction::None;
+    let viewport = egui::ViewportId::from_hash_of("folder-search-viewport");
+    let level = if search.pinned {
+        egui::WindowLevel::AlwaysOnTop
+    } else {
+        egui::WindowLevel::Normal
+    };
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([820.0, 620.0])
+        .with_min_inner_size([480.0, 320.0])
+        .with_window_level(level);
+    ctx.show_viewport_immediate(viewport, builder, |ctx, class| {
+        if class == egui::ViewportClass::Embedded {
+            let mut open = true;
+            egui::Window::new(title)
+                .id(egui::Id::new("folder-search"))
+                .open(&mut open)
+                .resizable(true)
+                .collapsible(false)
+                .default_width(680.0)
+                .min_width(460.0)
+                .show(ctx, |ui| action = show_search_ui(ui, search, keymap));
+            if !open {
+                action = SearchAction::Close;
+            }
+            return;
+        }
+        egui::CentralPanel::default().show(ctx, |ui| action = show_search_ui(ui, search, keymap));
+        let (close, focused) =
+            ctx.input(|input| (input.viewport().close_requested(), input.viewport().focused));
+        if close {
+            action = SearchAction::Close;
+        }
+        // Unpinned, it goes away like PhpStorm's when another window —
+        // the editor — is clicked.
+        match focused {
+            Some(true) => search.had_focus = true,
+            Some(false) if search.had_focus && !search.pinned => {
+                if matches!(action, SearchAction::None) {
+                    action = SearchAction::Close;
+                }
+            }
+            _ => {}
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && !search.confirming
+        {
+            action = SearchAction::Close;
+        }
+    });
+    if search.pinned != pinned_before {
+        ctx.data_mut(|data| data.insert_persisted(pin_id, search.pinned));
     }
     action
+}
+
+/// PhpStorm's pin: an outline when off, filled and blue when on.
+fn pin_button(ui: &mut egui::Ui, pinned: &mut bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+    let response = response.on_hover_text(if *pinned {
+        "Окно закреплено: остаётся открытым и поверх IDE. Щелчок — открепить"
+    } else {
+        "Закрепить окно: не закрывать после перехода к файлу и при щелчке в редакторе"
+    });
+    if response.clicked() {
+        *pinned = !*pinned;
+    }
+    let painter = ui.painter();
+    if response.hovered() || *pinned {
+        let fill = if *pinned {
+            Color32::from_rgb(45, 70, 110)
+        } else {
+            Color32::from_rgb(60, 62, 70)
+        };
+        painter.rect_filled(rect, 4.0, fill);
+    }
+    let color = if *pinned {
+        Color32::from_rgb(140, 190, 255)
+    } else {
+        Color32::from_rgb(170, 172, 182)
+    };
+    let stroke = egui::Stroke::new(1.4_f32, color);
+    let c = rect.center();
+    // The head: a short wide bar on a narrower body, then the needle.
+    let head = egui::Rect::from_center_size(c + Vec2::new(0.0, -5.0), Vec2::new(8.0, 3.0));
+    let body = egui::Rect::from_min_max(
+        egui::pos2(c.x - 2.5, head.max.y),
+        egui::pos2(c.x + 2.5, c.y + 1.5),
+    );
+    let base = egui::Rect::from_center_size(egui::pos2(c.x, c.y + 2.5), Vec2::new(10.0, 2.0));
+    if *pinned {
+        painter.rect_filled(head, 1.0, color);
+        painter.rect_filled(body, 0.0, color);
+        painter.rect_filled(base, 1.0, color);
+    } else {
+        painter.rect_stroke(head, 1.0, stroke);
+        painter.rect_stroke(body, 0.0, stroke);
+        painter.rect_stroke(base, 1.0, stroke);
+    }
+    painter.line_segment(
+        [egui::pos2(c.x, base.max.y), egui::pos2(c.x, c.y + 8.5)],
+        stroke,
+    );
 }
 
 /// The replacement field, «Заменить все», and its confirmation line.
@@ -295,7 +393,14 @@ fn replace_row(ui: &mut egui::Ui, search: &mut FolderSearch) -> Option<SearchAct
 
 fn show_search_ui(ui: &mut egui::Ui, search: &mut FolderSearch, keymap: &Keymap) -> SearchAction {
     let mut action = SearchAction::None;
-    ui.label(RichText::new(pretty_path(&search.folder)).color(Color32::from_rgb(180, 180, 186)));
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(pretty_path(&search.folder)).color(Color32::from_rgb(180, 180, 186)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            pin_button(ui, &mut search.pinned);
+        });
+    });
     ui.horizontal(|ui| {
         let edit = ui.add(
             egui::TextEdit::singleline(&mut search.query)

@@ -11,6 +11,9 @@ use crate::editor::{Buffer, Folding, Motion};
 use crate::git::diff::{LineMark, Marks};
 use crate::highlight::{Kind, Span};
 
+/// Indent guides: barely there, and a little brighter for the caret's block.
+const GUIDE: Color32 = Color32::from_rgb(52, 54, 61);
+const GUIDE_ACTIVE: Color32 = Color32::from_rgb(98, 101, 112);
 const FONT_SIZE: f32 = 14.0;
 
 /// How serious an underlined range is. Colors follow PhpStorm.
@@ -304,6 +307,7 @@ fn show_editor_inner(
             &painter, buffer, &rows, origin.x, &row_top, m.row_h, m.char_w,
         );
     }
+    paint_indent_guides(ui, &painter, buffer, &rows, origin.x, &row_top, &m);
     for (line, galley) in &rows {
         // A selected line break shows as one extra cell, like PhpStorm.
         let (_, end) = buffer.line_bytes(*line);
@@ -565,6 +569,25 @@ fn show_editor_inner(
         if let Some(index) = hit(buffer) {
             buffer.set_cursor(index, true);
         }
+    } else if response.triple_clicked() {
+        // Three clicks: the whole line, with its line break, as PhpStorm.
+        if let Some(index) = hit(buffer) {
+            let line = buffer.line_of(index);
+            let start = buffer.line_start(line);
+            let end = if line + 1 < buffer.line_count() {
+                buffer.line_start(line + 1)
+            } else {
+                start + buffer.line_len(line)
+            };
+            buffer.select_range(start, end);
+        }
+        response.request_focus();
+    } else if response.double_clicked() && !ui.input(|input| input.modifiers.alt) {
+        // Two clicks: the word under the pointer.
+        if let Some((start, end)) = hit(buffer).and_then(|index| word_at(buffer, index)) {
+            buffer.select_range(start, end);
+        }
+        response.request_focus();
     } else if response.clicked() && ui.input(|input| input.modifiers.alt) {
         // Alt+click: one more caret (or one less, on an existing caret).
         if let Some(index) = hit(buffer) {
@@ -720,7 +743,9 @@ fn caret_at(ui: &egui::Ui, buffer: &Buffer, folds: &Folding, m: &Metrics, relati
 /// Keys while there are several carets: every caret types, deletes and
 /// moves. Smart pairs and indent rules apply to one caret only.
 fn apply_keys_each(ui: &mut egui::Ui, buffer: &mut Buffer, keymap: &Keymap) -> Option<Command> {
-    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::Tab)) {
+        // Several carets: Shift+Tab does nothing rather than type a Tab.
+    } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab)) {
         buffer.insert_each("    ");
     }
     let mut action = None;
@@ -1007,6 +1032,198 @@ fn paint_change_marks(
 }
 
 /// The ▾/▸ markers of foldable blocks, and `…` after a folded line.
+/// Leading spaces and tabs of a line.
+fn indent_of(line: &str) -> &str {
+    let end = line
+        .find(|ch: char| ch != ' ' && ch != '\t')
+        .unwrap_or(line.len());
+    &line[..end]
+}
+
+/// Where a block's guide runs: the line that opens it, that line's indent
+/// width, and one line the guide passes beside.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GuideCell {
+    start: usize,
+    indent: f32,
+    line: usize,
+}
+
+/// How far up or down a blank line, or the caret's block, is looked for.
+const GUIDE_SCAN: usize = 2_000;
+
+/// Indent guides by indentation, as PhpStorm and VS Code draw them, for
+/// any language — HTML and Blade tags too: a line opens a block when the
+/// lines after it are indented deeper, and its guide runs at its indent
+/// down to the line that comes back to it. `indent(line)` is `None` for a
+/// blank line. Returns the cells beside `visible` lines, and the start of
+/// the block around `caret`.
+fn indent_guides(
+    indent: &mut dyn FnMut(usize) -> Option<f32>,
+    visible: &[usize],
+    line_count: usize,
+    caret: usize,
+) -> (Vec<GuideCell>, Option<usize>) {
+    let mut cells = Vec::new();
+    let Some(&first) = visible.first() else {
+        return (cells, None);
+    };
+    let near = |indent: &mut dyn FnMut(usize) -> Option<f32>, from: usize, up: bool| {
+        let mut line = from;
+        for _ in 0..GUIDE_SCAN {
+            if up {
+                line = line.checked_sub(1)?;
+            } else {
+                line += 1;
+                if line >= line_count {
+                    return None;
+                }
+            }
+            if let Some(width) = indent(line) {
+                return Some((line, width));
+            }
+        }
+        None
+    };
+    // The blocks open above the first visible line: its nearest non-blank
+    // line above, and that line's ancestors (each less indented).
+    let mut stack: Vec<(usize, f32)> = Vec::new();
+    if let Some((above, width)) = near(indent, first, true) {
+        stack.push((above, width));
+        let mut limit = width;
+        let mut line = above;
+        while limit > 0.0 {
+            let Some((up, up_width)) = near(indent, line, true) else {
+                break;
+            };
+            line = up;
+            if up_width < limit {
+                stack.push((up, up_width));
+                limit = up_width;
+            }
+        }
+        stack.reverse();
+    }
+    for &line in visible {
+        match indent(line) {
+            Some(width) => {
+                while stack.last().is_some_and(|(_, at)| *at >= width) {
+                    stack.pop();
+                }
+                cells.extend(stack.iter().map(|&(start, indent)| GuideCell {
+                    start,
+                    indent,
+                    line,
+                }));
+                stack.push((line, width));
+            }
+            None => {
+                // A blank line keeps the guides of the deeper of its
+                // neighbours, so a block does not break at an empty line.
+                let before = near(indent, line, true).map_or(0.0, |(_, width)| width);
+                let after = near(indent, line, false).map_or(0.0, |(_, width)| width);
+                let deeper = before.max(after);
+                cells.extend(stack.iter().filter(|(_, at)| *at < deeper).map(
+                    |&(start, indent)| GuideCell {
+                        start,
+                        indent,
+                        line,
+                    },
+                ));
+            }
+        }
+    }
+    // The caret's block: the one it opens, the one it closes, or the one
+    // it is inside.
+    let caret_width =
+        indent(caret).unwrap_or_else(|| near(indent, caret, false).map_or(0.0, |(_, width)| width));
+    let next = near(indent, caret, false).map(|(_, width)| width);
+    let prev = near(indent, caret, true).map(|(_, width)| width);
+    let active = if indent(caret).is_some() && next.is_some_and(|width| width > caret_width) {
+        Some(caret)
+    } else {
+        let closing = prev.is_some_and(|width| width > caret_width);
+        let mut line = caret;
+        let mut found = None;
+        while let Some((up, width)) = near(indent, line, true) {
+            line = up;
+            if closing && width <= caret_width {
+                found = (width == caret_width).then_some(up);
+                break;
+            }
+            if !closing && width < caret_width {
+                found = Some(up);
+                break;
+            }
+        }
+        found
+    };
+    (cells, active)
+}
+
+/// Thin lines down a block, from its opening line to its closing one.
+#[allow(clippy::too_many_arguments)]
+fn paint_indent_guides(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    buffer: &Buffer,
+    rows: &[(usize, Arc<Galley>)],
+    origin_x: f32,
+    top: &dyn Fn(usize) -> f32,
+    m: &Metrics,
+) {
+    let text = buffer.text_ref();
+    // Indent widths by their text: tabs measured as the editor draws them.
+    let mut widths: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+    let mut indent = |line: usize| -> Option<f32> {
+        let (start, end) = buffer.line_bytes(line);
+        let body = &text[start..end];
+        if body.trim().is_empty() {
+            return None;
+        }
+        let lead = indent_of(body);
+        if let Some(width) = widths.get(lead) {
+            return Some(*width);
+        }
+        let width = ui.fonts(|fonts| {
+            fonts
+                .layout_no_wrap(lead.to_string(), m.font.clone(), Color32::WHITE)
+                .size()
+                .x
+        });
+        widths.insert(lead.to_string(), width);
+        Some(width)
+    };
+    let visible: Vec<usize> = rows.iter().map(|(line, _)| *line).collect();
+    let caret = buffer.line_of(buffer.cursor());
+    let (cells, active) = indent_guides(&mut indent, &visible, buffer.line_count(), caret);
+    // Rows of one block next to each other become one line.
+    let mut runs: Vec<(usize, f32, f32, f32)> = Vec::new();
+    for cell in cells {
+        let (y0, y1) = (top(cell.line), top(cell.line) + m.row_h);
+        match runs
+            .iter_mut()
+            .find(|(start, _, _, end)| *start == cell.start && (end - y0).abs() < 0.5)
+        {
+            Some(run) => run.3 = y1,
+            None => runs.push((cell.start, cell.indent, y0, y1)),
+        }
+    }
+    for (start, indent, y0, y1) in runs {
+        // Just left of the opening line's first character.
+        let x = (origin_x + indent - m.char_w * 0.3).round() + 0.5;
+        let color = if active == Some(start) {
+            GUIDE_ACTIVE
+        } else {
+            GUIDE
+        };
+        painter.line_segment(
+            [Pos2::new(x, y0), Pos2::new(x, y1)],
+            Stroke::new(1.0_f32, color),
+        );
+    }
+}
+
 fn paint_folds(
     ui: &egui::Ui,
     painter: &egui::Painter,
@@ -1078,8 +1295,19 @@ fn apply_keys(
     if buffer.has_extra_carets() {
         return apply_keys_each(ui, buffer, keymap);
     }
-    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab)) {
-        buffer.insert("    ");
+    // Tab over a selection moves its lines, as PhpStorm; Shift+Tab moves
+    // them (or the caret's line) back.
+    // Shift+Tab first: a plain-Tab check would take it too (egui matches
+    // keys ignoring Shift).
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::Tab)) {
+        buffer.outdent_lines();
+    } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+        let (start, end) = buffer.selection();
+        if start == end {
+            buffer.insert("    ");
+        } else {
+            buffer.indent_lines();
+        }
     }
     let mut action = None;
     let events = ui.input(|input| input.events.clone());
@@ -1329,6 +1557,63 @@ fn kind_color(kind: Kind) -> Color32 {
 
 #[cfg(test)]
 mod tests {
+
+    /// Guides of `text` with every line visible: `(start, indent, line)`.
+    fn guides_of(text: &str, caret: usize) -> (Vec<(usize, usize, usize)>, Option<usize>) {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut indent = |line: usize| {
+            let body = lines[line];
+            (!body.trim().is_empty()).then(|| super::indent_of(body).len() as f32)
+        };
+        let visible: Vec<usize> = (0..lines.len()).collect();
+        let (cells, active) = super::indent_guides(&mut indent, &visible, lines.len(), caret);
+        let cells = cells
+            .into_iter()
+            .map(|cell| (cell.start, cell.indent as usize, cell.line))
+            .collect();
+        (cells, active)
+    }
+
+    #[test]
+    fn guides_follow_html_tags_by_indent() {
+        let text = "<div>\n    <div class=\"mt-4\">\n        {{ $links }}\n\n        <p>x</p>\n    </div>\n</div>";
+        let (cells, active) = guides_of(text, 5);
+        assert_eq!(
+            cells,
+            vec![
+                (0, 0, 1),
+                (0, 0, 2),
+                (1, 4, 2),
+                (0, 0, 3), // a blank line inside keeps both guides
+                (1, 4, 3),
+                (0, 0, 4),
+                (1, 4, 4),
+                (0, 0, 5), // </div> closes block 1: its guide stops above
+            ]
+        );
+        assert_eq!(
+            active,
+            Some(1),
+            "the caret on a closing line lights its block"
+        );
+        assert_eq!(guides_of(text, 1).1, Some(1), "on an opening line, too");
+        assert_eq!(guides_of(text, 2).1, Some(1), "inside: the block around");
+    }
+
+    #[test]
+    fn guides_start_from_blocks_above_the_screen() {
+        let text = "fn a() {\n    if x {\n        one();\n        two();\n    }\n}";
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut indent = |line: usize| {
+            let body = lines[line];
+            (!body.trim().is_empty()).then(|| super::indent_of(body).len() as f32)
+        };
+        // Only lines 3..=4 on screen: the blocks opened on 0 and 1 go on.
+        let (cells, _) = super::indent_guides(&mut indent, &[3, 4], lines.len(), 3);
+        let cells: Vec<(usize, usize)> = cells.iter().map(|c| (c.start, c.line)).collect();
+        assert_eq!(cells, vec![(0, 3), (1, 3), (0, 4)]);
+    }
+
     use super::line_job;
     use crate::highlight::{Kind, Span};
 
