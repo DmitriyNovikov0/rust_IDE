@@ -1,12 +1,14 @@
 //! Tree-sitter highlighters. PHP and Blade implement the same trait.
 
 mod blade;
+mod html;
 mod php;
 mod query;
 
 pub use blade::{blade_issues, BladeHighlighter};
+pub use html::Embedder;
 pub use php::PhpHighlighter;
-pub use query::QueryHighlighter;
+pub use query::{Injection, QueryHighlighter};
 /// The grammar type language packages hand to [`QueryHighlighter`].
 pub use tree_sitter::Language;
 

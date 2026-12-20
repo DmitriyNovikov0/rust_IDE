@@ -5,7 +5,7 @@
 //! its brackets give.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{channel, Receiver};
 
 use crate::Waker;
@@ -109,7 +109,7 @@ pub fn run(
 
 fn run_now(tool: &Tool, root: &Path, ext: &str, text: &str) -> Result<String, String> {
     use std::io::Write;
-    let mut command = Command::new(&tool.program);
+    let mut command = crate::tools::command(&tool.program);
     command.args(&tool.args).current_dir(root);
     crate::git::hide_console(&mut command);
     let failed =

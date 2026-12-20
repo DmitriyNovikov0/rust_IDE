@@ -1549,7 +1549,9 @@ fn kind_color(kind: Kind) -> Color32 {
         Kind::Comment => Color32::from_rgb(106, 153, 85),
         Kind::Number | Kind::Constant => Color32::from_rgb(181, 206, 168),
         Kind::Function => Color32::from_rgb(220, 220, 170),
-        Kind::Type | Kind::Tag => Color32::from_rgb(78, 201, 176),
+        Kind::Type => Color32::from_rgb(78, 201, 176),
+        // HTML tag names, as VS Code's Dark+ paints them.
+        Kind::Tag => Color32::from_rgb(86, 156, 214),
         Kind::Variable | Kind::Property => Color32::from_rgb(156, 220, 254),
         Kind::Operator | Kind::Punctuation => Color32::from_rgb(180, 180, 180),
     }

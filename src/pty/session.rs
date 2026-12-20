@@ -15,6 +15,69 @@ pub struct PtySession {
     writer: Option<Box<dyn Write + Send>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     rx: Receiver<Vec<u8>>,
+    log: Log,
+}
+
+/// What went between the IDE and the shell, raw, in a text file: `<<` is
+/// what the shell (ConPTY) sent, `>>` what the IDE typed. Escape codes are
+/// written out (`\e[3D`), so a misdrawn screen can be traced to the byte.
+/// Kept to the last run, at most [`LOG_LIMIT`] bytes.
+#[derive(Clone)]
+struct Log(Option<std::sync::Arc<std::sync::Mutex<(std::fs::File, usize)>>>);
+
+const LOG_LIMIT: usize = 2 * 1024 * 1024;
+
+/// `%TEMP%\rust-ide-terminal.log` (or the system's temp folder).
+pub fn log_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("rust-ide-terminal.log")
+}
+
+impl Log {
+    fn start() -> Self {
+        Self(
+            std::fs::File::create(log_path())
+                .ok()
+                .map(|file| std::sync::Arc::new(std::sync::Mutex::new((file, 0)))),
+        )
+    }
+
+    fn write(&self, arrow: &str, bytes: &[u8]) {
+        let Some(shared) = &self.0 else {
+            return;
+        };
+        let Ok(mut guard) = shared.lock() else {
+            return;
+        };
+        let (file, written) = &mut *guard;
+        if *written > LOG_LIMIT {
+            return;
+        }
+        let line = format!("{arrow} {}\n", escape(bytes));
+        *written += line.len();
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Bytes as readable text: ESC as `\e`, other control codes as `\r`,
+/// `\n`, `\b`, `\t` or `\xNN`; text stays text.
+fn escape(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in String::from_utf8_lossy(bytes).chars() {
+        match chunk {
+            '\x1b' => out.push_str("\\e"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\x07' => out.push_str("\\a"),
+            ch if (ch as u32) < 0x20 || ch == '\x7f' => {
+                out.push_str(&format!("\\x{:02x}", ch as u32))
+            }
+            '\\' => out.push_str("\\\\"),
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 impl PtySession {
@@ -32,7 +95,17 @@ impl PtySession {
         #[cfg(windows)]
         {
             let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
-            Self::spawn(&shell, &[], cwd, wake)
+            // cmd in UTF-8: PHP and Artisan write UTF-8, and Windows 10's
+            // ConPTY misplaces the cursor after Cyrillic in code page 866.
+            let is_cmd = std::path::Path::new(&shell)
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"));
+            let args: &[&str] = if is_cmd {
+                &["/K", "chcp 65001>nul"]
+            } else {
+                &[]
+            };
+            Self::spawn(&shell, args, cwd, wake)
         }
         #[cfg(not(windows))]
         {
@@ -59,6 +132,10 @@ impl PtySession {
         }
         command.cwd(shell_cwd(cwd));
         command.env("TERM", "xterm-256color");
+        // PHP, Composer and the rest from the `tools` folder first.
+        if let Some(path) = crate::tools::path() {
+            command.env("PATH", path);
+        }
 
         let child = pair
             .slave
@@ -70,6 +147,12 @@ impl PtySession {
             .map_err(|err| err.to_string())?;
         let writer = pair.master.take_writer().map_err(|err| err.to_string())?;
 
+        let log = Log::start();
+        log.write(
+            "##",
+            format!("{program} {args:?} in {}", cwd.display()).as_bytes(),
+        );
+        let reader_log = log.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("pty-reader".into())
@@ -79,6 +162,7 @@ impl PtySession {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            reader_log.write("<<", &buf[..n]);
                             if tx.send(buf[..n].to_vec()).is_err() {
                                 break;
                             }
@@ -97,6 +181,7 @@ impl PtySession {
             writer: Some(writer),
             child,
             rx,
+            log,
         })
     }
 
@@ -106,12 +191,15 @@ impl PtySession {
             .writer
             .as_mut()
             .ok_or_else(|| "pty closed".to_string())?;
+        self.log.write(">>", bytes);
         writer.write_all(bytes).map_err(|err| err.to_string())?;
         writer.flush().map_err(|err| err.to_string())
     }
 
     /// Tells the PTY its new size, in character cells.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        self.log
+            .write("##", format!("resize {cols}x{rows}").as_bytes());
         let master = self
             .master
             .as_ref()
@@ -170,6 +258,15 @@ impl Drop for PtySession {
 mod tests {
     use super::PtySession;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_log_spells_out_escape_codes() {
+        assert_eq!(
+            super::escape(b"dir\x1b[3D\x08 \r\n\x7f"),
+            "dir\\e[3D\\b \\r\\n\\x7f"
+        );
+        assert_eq!(super::escape("Парсер\\".as_bytes()), "Парсер\\\\");
+    }
 
     #[test]
     fn echo_runs_in_the_pty() {

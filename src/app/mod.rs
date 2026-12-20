@@ -89,7 +89,7 @@ use settings_view::{show_settings, SettingsAction};
 use sql_view::{show_sql, SqlConsole};
 use tab_bar::{show_tab_bar, TabBarAction, TabInfo, TabStrip};
 use table_view::{show_table, TableAction, TableView};
-use terminal_view::{show_terminal, terminal_has_focus, terminal_header, TermAction};
+use terminal_view::{show_terminal, terminal_has_focus, terminal_header, PhpMenu, TermAction};
 use tree_view::{show_tree, TreeAction};
 use usages_view::{show_usages, UsageFile, UsageRow, Usages};
 
@@ -246,6 +246,14 @@ pub struct IdeApp {
     file_dialog: Option<FileDialog>,
     /// Settings in effect, loaded at start and saved by the settings window.
     settings: Settings,
+    /// PHP, Composer and other programs from the `tools` folder.
+    tools: crate::tools::Tools,
+    /// The PHP picked in the terminal's menu (a folder name in `tools`).
+    php_choice: Option<String>,
+    /// The PHP in use for the open project, and where it came from.
+    php_pick: crate::tools::PhpPick,
+    /// composer.phar being downloaded into `tools`.
+    composer_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// The settings window's working copy; `Some` while the window is open.
     settings_draft: Option<Settings>,
     /// Tabs, active tab, and open folders as last written to the session
@@ -553,6 +561,13 @@ impl IdeApp {
             recent: None,
             file_dialog: None,
             settings: Settings::load(),
+            tools: crate::tools::Tools::scan(),
+            php_choice: crate::tools::load_choice(),
+            php_pick: crate::tools::PhpPick {
+                name: None,
+                source: crate::tools::PhpSource::Newest,
+            },
+            composer_job: None,
             settings_draft: None,
             saved_layout: None,
             exit_approved: false,
@@ -571,6 +586,7 @@ impl IdeApp {
             completion_wanted: None,
             language_rows: Vec::new(),
         };
+        app.refresh_php(None);
         // No path on the command line: reopen the last project, as PhpStorm does.
         if let Some(path) = initial.or_else(last_project) {
             app.open_path(path);
@@ -619,6 +635,8 @@ impl IdeApp {
             self.banner = Some("Сначала сохраните или закройте изменённые файлы.".to_string());
             return;
         }
+        // Before the terminal starts: it gets this project's PHP.
+        self.refresh_php(Some(&root));
         match Workspace::open(root, self.wake.clone()) {
             Ok(workspace) => {
                 self.save_session();
@@ -626,7 +644,11 @@ impl IdeApp {
                 self.banner = None;
                 self.restore_session();
             }
-            Err(err) => self.banner = Some(err),
+            Err(err) => {
+                self.banner = Some(err);
+                let root = self.project_root();
+                self.refresh_php(root.as_deref());
+            }
         }
     }
 
@@ -638,6 +660,7 @@ impl IdeApp {
                 self.banner = Some("That file has no parent folder.".to_string());
                 return;
             };
+            self.refresh_php(None);
             self.workspace = Some(Workspace::loose(dir, self.wake.clone()));
         }
         self.open_file(file);
@@ -1000,7 +1023,7 @@ impl IdeApp {
                     self.goto = Some(PickerState::default());
                 }
             }
-            Command::NewFile => {
+            Command::NewFile | Command::NewFolder | Command::NewPhpClass => {
                 // Next to the open file, as PhpStorm does; the root otherwise.
                 let dir = self
                     .active_tab()
@@ -1013,7 +1036,10 @@ impl IdeApp {
                             .map(|workspace| workspace.root.clone())
                     });
                 if let Some(dir) = dir {
-                    self.file_dialog = Some(FileDialog::create(dir, false));
+                    self.file_dialog = Some(match command {
+                        Command::NewPhpClass => FileDialog::class(dir),
+                        command => FileDialog::create(dir, command == Command::NewFolder),
+                    });
                 }
             }
             Command::RenameFile => {
@@ -1218,6 +1244,7 @@ impl IdeApp {
             }
             TreeAction::NewFile(dir) => self.file_dialog = Some(FileDialog::create(dir, false)),
             TreeAction::NewFolder(dir) => self.file_dialog = Some(FileDialog::create(dir, true)),
+            TreeAction::NewPhpClass(dir) => self.file_dialog = Some(FileDialog::class(dir)),
             TreeAction::Rename(path) => self.file_dialog = Some(FileDialog::rename(path)),
             TreeAction::Delete(path) => {
                 let Some(workspace) = self.workspace.as_ref() else {
@@ -1276,6 +1303,9 @@ impl IdeApp {
             FileDialog::Create {
                 dir, folder, name, ..
             } => self.create_item(dir, name, *folder),
+            FileDialog::Class {
+                dir, name, kind, ..
+            } => self.create_class(dir, name, *kind),
             FileDialog::Rename { path, name, .. } => self.rename_item(path, name),
             FileDialog::Delete { path, .. } => self.delete_item(path),
         };
@@ -1284,6 +1314,162 @@ impl IdeApp {
             dialog.set_error(err);
             self.file_dialog = Some(dialog);
         }
+    }
+
+    /// The open project folder; `None` for loose files or nothing open.
+    fn project_root(&self) -> Option<PathBuf> {
+        self.workspace
+            .as_ref()
+            .filter(|workspace| workspace.folder)
+            .map(|workspace| workspace.root.clone())
+    }
+
+    /// Picks the PHP for `root` and gives it to the processes started from
+    /// now on. `true` when it changed.
+    fn refresh_php(&mut self, root: Option<&Path>) -> bool {
+        let pick = self.tools.pick_for(root, self.php_choice.as_deref());
+        let changed = pick.name != self.php_pick.name;
+        self.tools.apply(pick.name.as_deref());
+        self.php_pick = pick;
+        changed
+    }
+
+    /// Runs a choice from the terminal's tools menu. `true`: the shell
+    /// should restart to get the new PATH.
+    fn tools_action(&mut self, action: TermAction) -> bool {
+        let root = self.project_root();
+        let rescan = |app: &mut Self| {
+            app.tools = crate::tools::Tools::scan();
+            app.refresh_php(root.as_deref());
+        };
+        match action {
+            TermAction::UsePhp(name) => {
+                match &root {
+                    // In a project the choice is the project's own.
+                    Some(root) => crate::tools::save_project_choice(root, Some(&name)),
+                    None => {
+                        crate::tools::save_choice(&name);
+                        self.php_choice = Some(name);
+                    }
+                }
+                self.refresh_php(root.as_deref())
+            }
+            TermAction::ForgetProjectPhp => {
+                if let Some(root) = &root {
+                    crate::tools::save_project_choice(root, None);
+                }
+                self.refresh_php(root.as_deref())
+            }
+            TermAction::DownloadComposer => {
+                let Some(dir) = self.tools.dir.clone() else {
+                    return false;
+                };
+                if self.composer_job.is_some() {
+                    return false;
+                }
+                let php = self
+                    .tools
+                    .chosen_php(self.php_pick.name.as_deref())
+                    .map(|php| php.binary.clone());
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let wake = self.wake.clone();
+                std::thread::spawn(move || {
+                    let _ = sender.send(crate::tools::download_composer(&dir, php.as_deref()));
+                    wake();
+                });
+                self.composer_job = Some(receiver);
+                false
+            }
+            TermAction::DefaultPhp(name) => {
+                crate::tools::save_choice(&name);
+                self.php_choice = Some(name);
+                self.refresh_php(root.as_deref())
+            }
+            TermAction::Rescan => {
+                rescan(self);
+                true
+            }
+            TermAction::CreateTools => {
+                match crate::tools::new_tools_dir() {
+                    Some(dir) => match std::fs::create_dir_all(&dir) {
+                        Ok(()) => {
+                            let _ = crate::tools::open_folder(&dir);
+                            rescan(self);
+                            self.banner = Some(format!(
+                                "Папка {} создана: положите туда PHP, composer, node… и нажмите «Найти заново».",
+                                dir.display()
+                            ));
+                        }
+                        Err(err) => self.banner = Some(format!("{}: {err}", dir.display())),
+                    },
+                    None => self.banner = Some("Не понять, где лежит программа.".to_string()),
+                }
+                false
+            }
+            TermAction::OpenTools => {
+                if let Some(dir) = &self.tools.dir {
+                    if let Err(err) = crate::tools::open_folder(dir) {
+                        self.banner = Some(err);
+                    }
+                }
+                false
+            }
+            TermAction::MakeIni(name) => {
+                let php = self.tools.php.iter().find(|php| php.name == name).cloned();
+                if let Some(php) = php {
+                    match crate::tools::make_php_ini(&php) {
+                        Ok(done) => self.notice(done),
+                        Err(err) => self.banner = Some(err),
+                    }
+                }
+                true
+            }
+            TermAction::ExternalConsole => {
+                let root = self
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.root.clone());
+                if let Some(root) = root {
+                    match crate::tools::open_console(&self.tools, &root) {
+                        Ok(done) => self.notice(done),
+                        Err(err) => self.banner = Some(err),
+                    }
+                }
+                false
+            }
+            TermAction::ShowLog => {
+                if let Err(err) = crate::fs::reveal(&crate::pty::log_path()) {
+                    self.banner = Some(err);
+                }
+                false
+            }
+            TermAction::None | TermAction::Restart => false,
+        }
+    }
+
+    /// Writes a PHP class file, shows it in the tree, and opens it with
+    /// the caret inside the class body.
+    fn create_class(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        kind: crate::php_class::ClassKind,
+    ) -> Result<(), String> {
+        let root = self
+            .workspace
+            .as_ref()
+            .map_or_else(|| dir.to_path_buf(), |workspace| workspace.root.clone());
+        let (path, caret) = crate::php_class::create(&root, dir, name, kind)?;
+        if let Some(workspace) = self.workspace.as_mut() {
+            workspace.refresh_files();
+            workspace.expand_to(path.parent().unwrap_or(&path));
+        }
+        self.open_file(path);
+        if let Some(tab) = self.active_tab_mut() {
+            tab.buffer.set_cursor(caret, false);
+        }
+        self.focus_requested = true;
+        Ok(())
     }
 
     /// Creates a file or folder, shows it in the tree, and opens a new file.
@@ -1304,6 +1490,12 @@ impl IdeApp {
         }
         if !folder {
             self.open_file(path);
+            // The caret under the template, ready to type.
+            if let Some(tab) = self.active_tab_mut() {
+                let end = tab.buffer.len();
+                tab.buffer.set_cursor(end, false);
+            }
+            self.focus_requested = true;
         }
         Ok(())
     }
@@ -3763,6 +3955,7 @@ impl eframe::App for IdeApp {
             self.toggle_debug_listen();
         }
         let mut restart = false;
+        let mut tools_action = TermAction::None;
         let mut jump = None;
         let mut usage_jump = None;
         let mut debug_action = None;
@@ -3817,11 +4010,22 @@ impl eframe::App for IdeApp {
                     if self.bottom == BottomTab::Terminal {
                         if let Some(workspace) = self.workspace.as_mut() {
                             ui.separator();
-                            let action = match &mut workspace.pty {
-                                Ok(session) => terminal_header(ui, Some(session), None),
-                                Err(err) => terminal_header(ui, None, Some(err.as_str())),
+                            let php = PhpMenu {
+                                tools: &self.tools,
+                                pick: &self.php_pick,
+                                project: workspace.folder,
+                                default: self.php_choice.as_deref(),
+                                downloading: self.composer_job.is_some(),
                             };
-                            restart = matches!(action, TermAction::Restart);
+                            let action = match &mut workspace.pty {
+                                Ok(session) => terminal_header(ui, Some(session), None, &php),
+                                Err(err) => terminal_header(ui, None, Some(err.as_str()), &php),
+                            };
+                            match action {
+                                TermAction::Restart => restart = true,
+                                TermAction::None => {}
+                                other => tools_action = other,
+                            }
                         }
                     }
                 });
@@ -3886,6 +4090,24 @@ impl eframe::App for IdeApp {
                     focus_editor(ctx);
                     self.jumped = true;
                 }
+            }
+        }
+        if self.tools_action(tools_action) {
+            restart = true;
+        }
+        if let Some(result) = self
+            .composer_job
+            .as_ref()
+            .and_then(|job| job.try_recv().ok())
+        {
+            self.composer_job = None;
+            match result {
+                Ok(done) => {
+                    self.notice(done);
+                    // The new phar goes into the shim and the shell's PATH.
+                    restart |= self.tools_action(TermAction::Rescan);
+                }
+                Err(err) => self.banner = Some(err),
             }
         }
         if restart {

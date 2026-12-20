@@ -18,6 +18,14 @@ pub enum FileDialog {
         error: Option<String>,
         fresh: bool,
     },
+    /// «Создать PHP-класс»: a class name, and what it declares.
+    Class {
+        dir: PathBuf,
+        name: String,
+        kind: crate::php_class::ClassKind,
+        error: Option<String>,
+        fresh: bool,
+    },
     Rename {
         path: PathBuf,
         name: String,
@@ -44,6 +52,16 @@ impl FileDialog {
         }
     }
 
+    pub fn class(dir: PathBuf) -> Self {
+        Self::Class {
+            dir,
+            name: String::new(),
+            kind: Default::default(),
+            error: None,
+            fresh: true,
+        }
+    }
+
     pub fn rename(path: PathBuf) -> Self {
         let name = path
             .file_name()
@@ -60,7 +78,9 @@ impl FileDialog {
     /// Shows `message` under the name field; the dialog stays open.
     pub fn set_error(&mut self, message: String) {
         match self {
-            Self::Create { error, .. } | Self::Rename { error, .. } => *error = Some(message),
+            Self::Create { error, .. } | Self::Class { error, .. } | Self::Rename { error, .. } => {
+                *error = Some(message)
+            }
             Self::Delete { .. } => {}
         }
     }
@@ -82,6 +102,7 @@ pub fn show_file_dialog(ctx: &egui::Context, dialog: &mut FileDialog, root: &Pat
     let title = match dialog {
         FileDialog::Create { folder: false, .. } => "Новый файл",
         FileDialog::Create { folder: true, .. } => "Новая папка",
+        FileDialog::Class { .. } => "Новый PHP-класс",
         FileDialog::Rename { .. } => "Переименовать",
         FileDialog::Delete { .. } => "Удалить",
     };
@@ -112,6 +133,52 @@ pub fn show_file_dialog(ctx: &egui::Context, dialog: &mut FileDialog, root: &Pat
                     if name_field(ui, name, hint, fresh, 0) {
                         result = DialogResult::Confirm;
                     }
+                    show_error(ui, error);
+                }
+                FileDialog::Class {
+                    dir,
+                    name,
+                    kind,
+                    error,
+                    fresh,
+                } => {
+                    let place = relative_path(root, dir)
+                        .filter(|relative| !relative.is_empty())
+                        .unwrap_or_else(|| "корень проекта".to_string());
+                    ui.label(RichText::new(format!("В папке: {place}")).color(Color32::GRAY));
+                    ui.horizontal(|ui| {
+                        for option in crate::php_class::ClassKind::ALL {
+                            ui.selectable_value(kind, option, option.title());
+                        }
+                    });
+                    if name_field(
+                        ui,
+                        name,
+                        "Имя, можно Http/Controllers/UserController",
+                        fresh,
+                        0,
+                    ) {
+                        result = DialogResult::Confirm;
+                    }
+                    // What the file will say, before it is made.
+                    let preview = match crate::php_class::parse_name(name) {
+                        _ if name.trim().is_empty() => String::new(),
+                        Ok((folders, class)) if !name.trim().is_empty() => {
+                            let folder = folders.iter().fold(dir.clone(), |at, part| at.join(part));
+                            let namespace = crate::php_class::namespace_for(root, &folder);
+                            let file = relative_path(root, &folder.join(format!("{class}.php")))
+                                .unwrap_or_else(|| format!("{class}.php"));
+                            match namespace {
+                                Some(namespace) => format!("namespace {namespace};\nфайл: {file}"),
+                                None => format!(
+                                    "без namespace: папки нет в autoload composer.json\nфайл: {file}"
+                                ),
+                            }
+                        }
+                        Ok(_) => String::new(),
+                        Err(err) => err,
+                    };
+                    ui.label(RichText::new(preview).monospace().color(Color32::GRAY));
                     show_error(ui, error);
                 }
                 FileDialog::Rename {

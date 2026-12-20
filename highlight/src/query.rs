@@ -1,5 +1,8 @@
 //! Highlighting for any tree-sitter grammar: the language and its
 //! `highlights.scm` come from a language package at run time.
+//! An optional `injections.scm` marks pieces written in another language
+//! (JavaScript in `<script>`, a fenced block in Markdown); the caller
+//! colors those with that language's highlighter.
 
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Parser, Query, QueryCursor};
@@ -15,6 +18,16 @@ pub struct QueryHighlighter {
     /// Color class and specificity (dot-separated parts of the name) for
     /// each capture index; `None` captures are ignored.
     kinds: Vec<Option<(Kind, usize)>>,
+    injections: Option<Query>,
+}
+
+/// A piece of the text in another language. Offsets are UTF-8 bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Injection {
+    /// Package id or file extension as the query names it (`javascript`, `py`).
+    pub language: String,
+    pub start: usize,
+    pub end: usize,
 }
 
 impl QueryHighlighter {
@@ -46,16 +59,43 @@ impl QueryHighlighter {
             parser,
             query,
             kinds,
+            injections: None,
         })
     }
-}
 
-impl Highlighter for QueryHighlighter {
-    fn highlight(&mut self, source: &str) -> Result<Vec<Span>, HighlightError> {
+    /// Adds an `injections.scm` query. Patterns capture the code with
+    /// `@injection.content`; its language comes from `@injection.language`
+    /// (the node's text) or `(#set! injection.language "css")`.
+    pub fn set_injections(&mut self, injections: &str) -> Result<(), HighlightError> {
+        if injections.trim().is_empty() {
+            self.injections = None;
+            return Ok(());
+        }
+        let language = self.parser.language().ok_or(HighlightError::Parse)?;
+        let query = Query::new(&language, injections)
+            .map_err(|err| HighlightError::Message(format!("injections.scm: {err}")))?;
+        self.injections = Some(query);
+        Ok(())
+    }
+
+    /// Colors `source` and lists the pieces in other languages.
+    pub fn highlight_injections(
+        &mut self,
+        source: &str,
+    ) -> Result<(Vec<Span>, Vec<Injection>), HighlightError> {
         let tree = self
             .parser
             .parse(source, None)
             .ok_or(HighlightError::Parse)?;
+        let spans = self.spans(&tree, source);
+        let injections = match &self.injections {
+            Some(query) => find_injections(query, &tree, source),
+            None => Vec::new(),
+        };
+        Ok((spans, injections))
+    }
+
+    fn spans(&self, tree: &tree_sitter::Tree, source: &str) -> Vec<Span> {
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&self.query, tree.root_node(), source.as_bytes());
         // One color per node. When two patterns capture the same node, the
@@ -82,7 +122,53 @@ impl Highlighter for QueryHighlighter {
             .into_iter()
             .map(|((start, end), (_, kind))| Span { start, end, kind })
             .collect();
-        Ok(resolve(spans))
+        resolve(spans)
+    }
+}
+
+fn find_injections(query: &Query, tree: &tree_sitter::Tree, source: &str) -> Vec<Injection> {
+    let content = query.capture_index_for_name("injection.content");
+    let named = query.capture_index_for_name("injection.language");
+    let mut found = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
+    while let Some(query_match) = matches.next() {
+        let mut language = query
+            .property_settings(query_match.pattern_index)
+            .iter()
+            .find(|property| &*property.key == "injection.language")
+            .and_then(|property| property.value.as_deref().map(str::to_string));
+        for capture in query_match.captures() {
+            if Some(capture.index) == named {
+                language = source
+                    .get(capture.node.byte_range())
+                    .map(|text| text.trim().to_ascii_lowercase());
+            }
+        }
+        let Some(language) = language.filter(|language| !language.is_empty()) else {
+            continue;
+        };
+        for capture in query_match.captures() {
+            if Some(capture.index) == content && capture.node.start_byte() < capture.node.end_byte()
+            {
+                found.push(Injection {
+                    language: language.clone(),
+                    start: capture.node.start_byte(),
+                    end: capture.node.end_byte(),
+                });
+            }
+        }
+    }
+    found
+}
+
+impl Highlighter for QueryHighlighter {
+    fn highlight(&mut self, source: &str) -> Result<Vec<Span>, HighlightError> {
+        let tree = self
+            .parser
+            .parse(source, None)
+            .ok_or(HighlightError::Parse)?;
+        Ok(self.spans(&tree, source))
     }
 }
 
@@ -119,5 +205,33 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("highlights.scm"), "{err}");
+    }
+
+    #[test]
+    fn injections_name_the_language_by_setting_or_by_text() {
+        let language = tree_sitter_php::LANGUAGE_PHP.into();
+        let mut engine = QueryHighlighter::new(&language, "(comment) @comment").unwrap();
+        engine
+            .set_injections(
+                "((text) @injection.content (#set! injection.language \"html\"))\n\
+                 ((comment) @injection.language @injection.content)",
+            )
+            .unwrap();
+        let source = "<b>hi</b><?php #Py\n";
+        let (_, found) = engine.highlight_injections(source).unwrap();
+        let got: Vec<(&str, &str)> = found
+            .iter()
+            .map(|injection| {
+                (
+                    injection.language.as_str(),
+                    &source[injection.start..injection.end],
+                )
+            })
+            .collect();
+        assert!(got.contains(&("html", "<b>hi</b>")), "{got:?}");
+        assert!(got.contains(&("#py", "#Py")), "{got:?}");
+        assert!(engine
+            .set_injections("(no_such_node) @injection.content")
+            .is_err());
     }
 }

@@ -27,6 +27,8 @@ pub enum Command {
     GoToFile,
     RecentFiles,
     NewFile,
+    NewFolder,
+    NewPhpClass,
     RenameFile,
     Replace,
     FindInFiles,
@@ -66,6 +68,8 @@ impl Command {
         Command::Save,
         Command::SaveAll,
         Command::NewFile,
+        Command::NewFolder,
+        Command::NewPhpClass,
         Command::RenameFile,
         Command::OpenFile,
         Command::OpenFolder,
@@ -130,6 +134,8 @@ impl Command {
             Command::GoToFile => "Перейти к файлу…",
             Command::RecentFiles => "Последние файлы",
             Command::NewFile => "Создать файл…",
+            Command::NewFolder => "Создать папку…",
+            Command::NewPhpClass => "Создать PHP-класс…",
             Command::RenameFile => "Переименовать файл…",
             Command::Replace => "Заменить…",
             Command::FindInFiles => "Найти в файлах…",
@@ -183,6 +189,8 @@ impl Command {
             Command::GoToFile => "Go to File",
             Command::RecentFiles => "Recent Files",
             Command::NewFile => "New File",
+            Command::NewFolder => "New Folder",
+            Command::NewPhpClass => "New PHP Class",
             Command::RenameFile => "Rename File",
             Command::Replace => "Replace",
             Command::FindInFiles => "Find in Files",
@@ -220,6 +228,8 @@ impl Command {
             | Command::SaveAll
             | Command::Settings
             | Command::NewFile
+            | Command::NewFolder
+            | Command::NewPhpClass
             | Command::RenameFile
             | Command::Exit => "Файл",
             Command::Undo
@@ -305,6 +315,8 @@ impl Default for Keymap {
             bindings: vec![
                 bind(ctrl_shift, Key::A, FindAction, Global),
                 bind(ctrl_shift, Key::N, GoToFile, Global),
+                // PhpStorm's «New…».
+                bind(Modifiers::ALT, Key::Insert, NewFile, Global),
                 bind(ctrl, Key::E, RecentFiles, Workbench),
                 bind(ctrl_shift, Key::F, FindInFiles, Global),
                 bind(ctrl_shift, Key::R, ReplaceInFiles, Global),

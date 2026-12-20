@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::highlight::{
     BladeHighlighter, Highlighter, Issue, LanguageId, PhpHighlighter, QueryHighlighter, Span,
 };
-use crate::languages::FileLanguage;
+use crate::languages::{FileLanguage, Package};
 use crate::plugin::PluginHost;
 use crate::Waker;
 
@@ -164,22 +164,32 @@ fn builtin_highlight(
     let language = match language {
         FileLanguage::Builtin(id) => *id,
         FileLanguage::Package(package) => {
-            let engine =
-                builtin
-                    .packages
-                    .entry(package.id.clone())
-                    .or_insert_with(|| match &package.language {
-                        Some(grammar) => QueryHighlighter::new(grammar, &package.highlights)
-                            .map_err(|err| format!("{}: {err}", package.name)),
-                        None => Err(package
-                            .grammar_error
-                            .clone()
-                            .unwrap_or_else(|| "грамматика не загружена".into())),
-                    });
-            return match engine {
-                Ok(engine) => engine.highlight(text).map_err(|err| err.to_string()),
-                Err(err) => Err(err.clone()),
+            let (mut spans, injections) = match package_engine(&mut builtin.packages, package) {
+                Ok(engine) => engine
+                    .highlight_injections(text)
+                    .map_err(|err| err.to_string())?,
+                Err(err) => return Err(err.clone()),
             };
+            if injections.is_empty() {
+                return Ok(spans);
+            }
+            for injection in injections {
+                let Some(inner) = embedded(
+                    &injection.language,
+                    &text[injection.start..injection.end],
+                    builtin,
+                ) else {
+                    continue;
+                };
+                spans.retain(|span| span.end <= injection.start || span.start >= injection.end);
+                spans.extend(inner.into_iter().map(|mut span| {
+                    span.start += injection.start;
+                    span.end += injection.start;
+                    span
+                }));
+            }
+            spans.sort_by_key(|span| span.start);
+            return Ok(spans);
         }
     };
     match language {
@@ -192,6 +202,48 @@ fn builtin_highlight(
             Ok(engine) => engine.highlight(text).map_err(|err| err.to_string()),
             Err(err) => Err(err.clone()),
         },
+    }
+}
+
+/// The highlighter of a package, built on first use.
+fn package_engine<'a>(
+    engines: &'a mut HashMap<String, Result<QueryHighlighter, String>>,
+    package: &Package,
+) -> &'a mut Result<QueryHighlighter, String> {
+    engines
+        .entry(package.id.clone())
+        .or_insert_with(|| match &package.language {
+            Some(grammar) => {
+                let mut engine = QueryHighlighter::new(grammar, &package.highlights)
+                    .map_err(|err| format!("{}: {err}", package.name))?;
+                // A broken injections.scm costs only the embedded colors.
+                if let Err(err) = engine.set_injections(&package.injections) {
+                    eprintln!("{}: {err}", package.name);
+                }
+                Ok(engine)
+            }
+            None => Err(package
+                .grammar_error
+                .clone()
+                .unwrap_or_else(|| "грамматика не загружена".into())),
+        })
+}
+
+/// Colors a piece in another language: `language` is a package id or one
+/// of its extensions (`js`, `py`). `None` when no package knows it.
+fn embedded(language: &str, code: &str, builtin: &mut Builtin) -> Option<Vec<Span>> {
+    let registry = crate::languages::registry();
+    let package = registry.by_id(language).or_else(|| {
+        registry
+            .all()
+            .iter()
+            .find(|package| package.extensions().iter().any(|ext| ext == language))
+            .cloned()
+    })?;
+    match package_engine(&mut builtin.packages, &package) {
+        // One level only: the injected code is colored without injections.
+        Ok(engine) => engine.highlight(code).ok(),
+        Err(_) => None,
     }
 }
 
@@ -234,5 +286,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(latest, Some(4), "the newest generation must be colored");
+    }
+
+    /// Needs the html, javascript, css and markdown packages in `languages/`.
+    #[test]
+    fn script_and_style_in_html_get_their_own_packages() {
+        use crate::highlight::Kind;
+        use crate::languages::registry;
+        let (Some(html), Some(markdown)) = (registry().by_id("html"), registry().by_id("markdown"))
+        else {
+            return;
+        };
+        let mut builtin = Builtin::new(Err(String::new()), Err(String::new()));
+        let source = "<style>.a { color: red; }</style>\n<script>const n = 1;</script>\n\
+                      <script type=\"text/template\"><b>x</b></script>";
+        let spans =
+            super::builtin_highlight(&FileLanguage::Package(html), source, &mut builtin).unwrap();
+        let got: Vec<(&str, Kind)> = spans
+            .iter()
+            .map(|span| (&source[span.start..span.end], span.kind))
+            .collect();
+        assert!(got.contains(&("const", Kind::Keyword)), "{got:?}");
+        assert!(got.contains(&("1", Kind::Number)), "{got:?}");
+        assert!(got.iter().any(|(text, _)| *text == "color"), "{got:?}");
+        assert!(
+            !got.iter()
+                .any(|(text, _)| *text == "<b>x</b>" || *text == "b"),
+            "{got:?}"
+        );
+        assert!(spans.windows(2).all(|pair| pair[0].start <= pair[1].start));
+
+        let source = "# T\n\n```js\nlet x = 'a';\n```\n";
+        let spans =
+            super::builtin_highlight(&FileLanguage::Package(markdown), source, &mut builtin)
+                .unwrap();
+        let got: Vec<&str> = spans
+            .iter()
+            .map(|span| &source[span.start..span.end])
+            .collect();
+        assert!(got.contains(&"let") && got.contains(&"'a'"), "{got:?}");
     }
 }

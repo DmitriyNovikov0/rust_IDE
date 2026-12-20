@@ -14,6 +14,7 @@ extern "C" {
 pub struct BladeHighlighter {
     parser: Parser,
     php: PhpHighlighter,
+    embedder: super::html::Embedder,
 }
 
 impl BladeHighlighter {
@@ -23,6 +24,7 @@ impl BladeHighlighter {
         Ok(Self {
             parser: blade_parser()?,
             php: PhpHighlighter::new()?,
+            embedder: Default::default(),
         })
     }
 }
@@ -259,8 +261,24 @@ impl Highlighter for BladeHighlighter {
             .parse(source, None)
             .ok_or(HighlightError::Parse)?;
         let mut spans = Vec::new();
-        walk(tree.root_node(), source, &mut spans, &mut self.php);
-        highlight_php_blocks(source, &mut spans, &mut self.php);
+        // Where Blade itself is: the HTML colors go around these.
+        let mut blade = Vec::new();
+        walk(
+            tree.root_node(),
+            source,
+            &mut spans,
+            &mut self.php,
+            &mut blade,
+        );
+        highlight_php_blocks(source, &mut spans, &mut self.php, &mut blade);
+        blade.sort_unstable();
+        spans.extend(super::html::html_spans(
+            source,
+            0,
+            source.len(),
+            &blade,
+            &mut self.embedder,
+        ));
         Ok(resolve(spans))
     }
 }
@@ -270,18 +288,38 @@ fn walk(
     source: &str,
     spans: &mut Vec<Span>,
     php: &mut PhpHighlighter,
+    blade: &mut Vec<(usize, usize)>,
 ) {
+    if matches!(node.kind(), "comment" | "directive" | "echo" | "raw_echo") {
+        blade.push((node.start_byte(), node.end_byte()));
+    }
     match node.kind() {
         "comment" => spans.push(Span {
             start: node.start_byte(),
             end: node.end_byte(),
             kind: Kind::Comment,
         }),
-        "directive" => spans.push(Span {
-            start: node.start_byte(),
-            end: node.end_byte(),
-            kind: Kind::Directive,
-        }),
+        "directive" => {
+            spans.push(Span {
+                start: node.start_byte(),
+                end: node.end_byte(),
+                kind: Kind::Directive,
+            });
+            // `@foreach ($users as $user)`: the parentheses hold PHP.
+            if let Some((open, close)) = directive_args(source, node.end_byte()) {
+                blade.push((open, close + 1));
+                push(spans, open, open + 1, Kind::Punctuation);
+                push(spans, close, close + 1, Kind::Punctuation);
+                let inner = &source[open + 1..close];
+                if let Ok(colored) = php.highlight_expression(inner) {
+                    for mut span in colored {
+                        span.start += open + 1;
+                        span.end += open + 1;
+                        spans.push(span);
+                    }
+                }
+            }
+        }
         "echo" | "raw_echo" => {
             if let Some(code) = node.child_by_field_name("code") {
                 push(
@@ -307,10 +345,47 @@ fn walk(
         _ => {
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                walk(child, source, spans, php);
+                walk(child, source, spans, php, blade);
             }
         }
     }
+}
+
+/// The `(` and its matching `)` right after a directive (spaces allowed
+/// between, not a new line). Quotes are skipped, so `')'` does not close.
+fn directive_args(source: &str, after: usize) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut at = after;
+    while at < bytes.len() && (bytes[at] == b' ' || bytes[at] == b'\t') {
+        at += 1;
+    }
+    if bytes.get(at) != Some(&b'(') {
+        return None;
+    }
+    let open = at;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match quote {
+            Some(_) if byte == b'\\' => at += 1,
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None => match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((open, at));
+                    }
+                }
+                _ => {}
+            },
+        }
+        at += 1;
+    }
+    None
 }
 
 fn push(spans: &mut Vec<Span>, start: usize, end: usize, kind: Kind) {
@@ -319,7 +394,12 @@ fn push(spans: &mut Vec<Span>, start: usize, end: usize, kind: Kind) {
     }
 }
 
-fn highlight_php_blocks(source: &str, spans: &mut Vec<Span>, php: &mut PhpHighlighter) {
+fn highlight_php_blocks(
+    source: &str,
+    spans: &mut Vec<Span>,
+    php: &mut PhpHighlighter,
+    blade: &mut Vec<(usize, usize)>,
+) {
     let bytes = source.as_bytes();
     let mut index = 0;
     while index + 4 <= bytes.len() {
@@ -339,6 +419,7 @@ fn highlight_php_blocks(source: &str, spans: &mut Vec<Span>, php: &mut PhpHighli
                     }
                 }
                 index = body_end + "@endphp".len();
+                blade.push((body_start - 4, index));
                 continue;
             }
         }
@@ -390,6 +471,46 @@ mod tests {
                 .any(|span| span.kind == Kind::Variable || span.kind == Kind::String),
             "{spans:?}"
         );
+    }
+
+    #[test]
+    fn html_around_blade_is_colored_and_blade_keeps_its_own() {
+        let mut highlighter = BladeHighlighter::new().expect("blade grammar");
+        let source = "<div class=\"card {{ $active }}\">\n    @if($ok)\n        <p>{{ $name }}</p>\n    @endif\n</div>\n{{-- <b>not a tag</b> --}}\n";
+        let spans = highlighter.highlight(source).expect("highlight");
+        let text = |kind: Kind| -> Vec<&str> {
+            spans
+                .iter()
+                .filter(|span| span.kind == kind)
+                .map(|span| &source[span.start..span.end])
+                .collect()
+        };
+        assert_eq!(text(Kind::Tag), ["div", "p", "p", "div"], "{spans:?}");
+        assert!(
+            text(Kind::Variable).contains(&"$ok"),
+            "directive arguments are PHP: {spans:?}"
+        );
+        assert!(text(Kind::Property).contains(&"class"), "{spans:?}");
+        assert!(
+            text(Kind::Variable).contains(&"$active"),
+            "the echo inside a value: {spans:?}"
+        );
+        assert!(
+            text(Kind::Directive).iter().any(|d| d.starts_with("@if")),
+            "{spans:?}"
+        );
+        assert!(
+            text(Kind::Comment).contains(&"{{-- <b>not a tag</b> --}}"),
+            "a Blade comment stays one comment: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn directive_arguments_end_at_their_own_parenthesis() {
+        let source = "@if ($a == ')' && f($b)) x";
+        let (open, close) = super::directive_args(source, 3).unwrap();
+        assert_eq!(&source[open..=close], "($a == ')' && f($b))");
+        assert_eq!(super::directive_args("@else\n(x)", 5), None);
     }
 
     #[test]

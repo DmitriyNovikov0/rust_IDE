@@ -17,11 +17,13 @@ mod languages;
 mod laravel;
 mod lsp;
 mod module;
+mod php_class;
 mod plugin;
 mod pty;
 mod session;
 mod settings;
 mod text;
+mod tools;
 mod xdebug;
 
 /// Wakes the window from another thread. Worker threads call it after they

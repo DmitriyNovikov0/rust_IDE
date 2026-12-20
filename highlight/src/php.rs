@@ -8,6 +8,7 @@ pub struct PhpHighlighter {
     parser: Parser,
     query: Query,
     names: Vec<String>,
+    embedder: super::html::Embedder,
 }
 
 impl PhpHighlighter {
@@ -29,6 +30,7 @@ impl PhpHighlighter {
             parser,
             query,
             names,
+            embedder: Default::default(),
         })
     }
 
@@ -101,7 +103,33 @@ impl Highlighter for PhpHighlighter {
                 });
             }
         }
+        // The HTML around `<?php ?>` (a template, a view): its own colors.
+        let mut text = Vec::new();
+        inline_html(tree.root_node(), &mut text);
+        for (from, to) in text {
+            spans.extend(super::html::html_spans(
+                source,
+                from,
+                to,
+                &[],
+                &mut self.embedder,
+            ));
+        }
         Ok(resolve(spans))
+    }
+}
+
+/// The `text` nodes outside PHP tags: the page's HTML.
+/// Anywhere in the tree: `foreach (…):` blocks hold their HTML deeper.
+fn inline_html(node: tree_sitter::Node<'_>, out: &mut Vec<(usize, usize)>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let parent_holds_html = matches!(node.kind(), "program" | "text_interpolation");
+        if child.kind() == "text" && parent_holds_html {
+            out.push((child.start_byte(), child.end_byte()));
+        } else if child.child_count() > 0 {
+            inline_html(child, out);
+        }
     }
 }
 
@@ -109,6 +137,27 @@ impl Highlighter for PhpHighlighter {
 mod tests {
     use super::super::{Highlighter, Kind};
     use super::PhpHighlighter;
+
+    #[test]
+    fn the_html_around_php_tags_is_colored() {
+        let mut highlighter = PhpHighlighter::new().expect("php grammar");
+        let source = "<ul class=\"menu\">\n<?php foreach ($items as $item): ?>\n  <li><?= $item ?></li>\n<?php endforeach; ?>\n</ul>\n";
+        let spans = highlighter.highlight(source).expect("highlight");
+        let tags: Vec<&str> = spans
+            .iter()
+            .filter(|span| span.kind == Kind::Tag)
+            .map(|span| &source[span.start..span.end])
+            // `<?php` and `?>` are PHP's own tags.
+            .filter(|tag| !tag.contains('?'))
+            .collect();
+        assert_eq!(tags, ["ul", "li", "li", "ul"], "{spans:?}");
+        assert!(
+            spans.iter().any(
+                |span| span.kind == Kind::Keyword && &source[span.start..span.end] == "foreach"
+            ),
+            "{spans:?}"
+        );
+    }
 
     #[test]
     fn colors_a_function_and_a_string() {

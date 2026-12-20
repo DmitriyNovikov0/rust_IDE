@@ -13,6 +13,11 @@ pub fn show_menu_bar(ui: &mut egui::Ui, keymap: &Keymap) -> Option<Command> {
     egui::menu::bar(ui, |ui| {
         ui.style_mut().spacing.button_padding = egui::vec2(8.0, 2.0);
         ui.menu_button("Файл", |ui| {
+            // «New» first, as in PhpStorm.
+            item(ui, keymap, Command::NewFile, &mut action);
+            item(ui, keymap, Command::NewFolder, &mut action);
+            item(ui, keymap, Command::NewPhpClass, &mut action);
+            ui.separator();
             item(ui, keymap, Command::OpenFile, &mut action);
             item(ui, keymap, Command::OpenFolder, &mut action);
             item(ui, keymap, Command::CloseTab, &mut action);
@@ -20,9 +25,8 @@ pub fn show_menu_bar(ui: &mut egui::Ui, keymap: &Keymap) -> Option<Command> {
             item(ui, keymap, Command::Save, &mut action);
             item(ui, keymap, Command::SaveAll, &mut action);
             ui.separator();
-            // Placeholders: visible PhpStorm rows, disabled, no command yet.
-            item(ui, keymap, Command::NewFile, &mut action);
             item(ui, keymap, Command::RenameFile, &mut action);
+            // Placeholders: visible PhpStorm rows, disabled, no command yet.
             placeholder(ui, "Открыть недавние");
             placeholder(ui, "Перезагрузить всё с диска");
             item(ui, keymap, Command::Settings, &mut action);

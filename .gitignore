@@ -10,3 +10,5 @@
 /modules/
 # Archives of the project are not part of it (GitHub refuses files over 100 MB)
 *.zip
+# PHP, Composer, Node… for the terminal (see README)
+/tools/

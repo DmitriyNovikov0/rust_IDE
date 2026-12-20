@@ -11,6 +11,13 @@ streaming-iterator = "=0.1.9"
 tree-sitter = "=0.27.2"
 tree-sitter-language = "=0.1.9"
 tree-sitter-php = "=0.23.11"
+# JavaScript in <script> and CSS in <style> of templates. Only the
+# php_highlight plugin turns this on: the IDE itself stays small.
+tree-sitter-javascript = { version = "=0.25.0", optional = true }
+tree-sitter-css = { version = "=0.25.0", optional = true }
+
+[features]
+embedded = ["dep:tree-sitter-javascript", "dep:tree-sitter-css"]
 
 [build-dependencies]
 cc = "=1.2.63"

@@ -9,6 +9,27 @@ const TERM_BG: Color32 = Color32::from_rgb(18, 18, 20);
 pub enum TermAction {
     None,
     Restart,
+    /// Use this PHP from `tools` (for the open project, or everywhere when
+    /// no project is open), and restart the shell with it.
+    UsePhp(String),
+    /// Drop the project's own choice: back to composer.json or the default.
+    ForgetProjectPhp,
+    /// Make this PHP the IDE-wide default.
+    DefaultPhp(String),
+    /// Download composer.phar into `tools/composer`.
+    DownloadComposer,
+    /// Look through `tools` again (after copying something in).
+    Rescan,
+    /// Create the `tools` folder and show it.
+    CreateTools,
+    /// Show the `tools` folder.
+    OpenTools,
+    /// Write `php.ini` for this PHP.
+    MakeIni(String),
+    /// A console window of its own (ConEmu or cmd), with the same PATH.
+    ExternalConsole,
+    /// Show the file with what went between the IDE and the shell.
+    ShowLog,
 }
 
 /// Where the terminal records its widget id each frame, so the window can
@@ -33,14 +54,30 @@ const FOCUS_WANTED: &str = "terminal-focus-wanted";
 
 /// The terminal's part of the bottom panel's tab row: Restart and the
 /// shell's state. Drawn inside the caller's horizontal row.
+/// What the PHP menu shows.
+pub struct PhpMenu<'a> {
+    pub tools: &'a crate::tools::Tools,
+    pub pick: &'a crate::tools::PhpPick,
+    /// A project folder is open (not loose files): choices are per project.
+    pub project: bool,
+    /// The IDE-wide choice.
+    pub default: Option<&'a str>,
+    /// Composer is being downloaded.
+    pub downloading: bool,
+}
+
 pub fn terminal_header(
     ui: &mut egui::Ui,
     session: Option<&mut PtySession>,
     error: Option<&str>,
+    php: &PhpMenu,
 ) -> TermAction {
     let mut action = TermAction::None;
     if ui.small_button("Перезапустить").clicked() {
         action = TermAction::Restart;
+    }
+    if let Some(picked) = tools_menu(ui, php) {
+        action = picked;
     }
     let exited = session.map(|pty| pty.has_exited()).unwrap_or(false);
     if let Some(message) = error {
@@ -48,6 +85,173 @@ pub fn terminal_header(
     } else if exited {
         ui.label("оболочка завершилась");
     }
+    action
+}
+
+/// «PHP 8.3»: what the `tools` folder gives the terminal, and the
+/// choice of PHP, as Open Server's console does.
+fn tools_menu(ui: &mut egui::Ui, menu: &PhpMenu) -> Option<TermAction> {
+    use crate::tools::PhpSource;
+    let tools = menu.tools;
+    let php = tools.chosen_php(menu.pick.name.as_deref());
+    let label = match php {
+        Some(php) => format!("PHP {}", php.version),
+        None => "Окружение".to_string(),
+    };
+    let mut action = None;
+    let response = ui.menu_button(label, |ui| {
+        ui.set_min_width(280.0);
+        let external = match crate::tools::conemu(tools) {
+            Some(_) => "Открыть в ConEmu",
+            None => "Открыть внешнюю консоль",
+        };
+        if ui
+            .button(external)
+            .on_hover_text("Отдельное окно в папке проекта, с тем же PHP и Composer")
+            .clicked()
+        {
+            action = Some(TermAction::ExternalConsole);
+            ui.close_menu();
+        }
+        if ui
+            .button("Журнал терминала")
+            .on_hover_text(
+                "Что ConPTY присылал и что набиралось — для разбора, если терминал рисует криво",
+            )
+            .clicked()
+        {
+            action = Some(TermAction::ShowLog);
+            ui.close_menu();
+        }
+        ui.separator();
+        let Some(dir) = &tools.dir else {
+            ui.label("Папки tools нет: в терминале PHP и прочее из системного PATH.");
+            ui.label(
+                egui::RichText::new(
+                    "Положите в tools папки PHP (например PHP-8.3 с php.exe), \
+                     composer с composer.phar, node, git…",
+                )
+                .small()
+                .color(Color32::GRAY),
+            );
+            if ui.button("Создать папку tools").clicked() {
+                action = Some(TermAction::CreateTools);
+                ui.close_menu();
+            }
+            return;
+        };
+        if tools.php.is_empty() {
+            ui.label("PHP в tools нет: используется системный.");
+        } else {
+            let title = if menu.project {
+                "PHP этого проекта: терминал, Artisan, Composer"
+            } else {
+                "PHP для терминала и Artisan"
+            };
+            ui.label(egui::RichText::new(title).small().color(Color32::GRAY));
+            for option in &tools.php {
+                let on = php.is_some_and(|php| php.name == option.name);
+                let text = format!("{}  ({})", option.version, option.name);
+                if ui.radio(on, text).clicked() && !on {
+                    action = Some(TermAction::UsePhp(option.name.clone()));
+                    ui.close_menu();
+                }
+            }
+            let why = match &menu.pick.source {
+                PhpSource::Project => "выбрана для проекта".to_string(),
+                PhpSource::Composer(constraint) => {
+                    format!("по composer.json: \"php\": \"{constraint}\"")
+                }
+                PhpSource::Default => "версия по умолчанию".to_string(),
+                PhpSource::Newest => "самая новая из tools".to_string(),
+            };
+            ui.label(egui::RichText::new(why).small().color(Color32::GRAY));
+            if menu.project
+                && menu.pick.source == PhpSource::Project
+                && ui
+                    .button("Не выбирать для проекта")
+                    .on_hover_text("Снова по composer.json, а без него — по умолчанию")
+                    .clicked()
+            {
+                action = Some(TermAction::ForgetProjectPhp);
+                ui.close_menu();
+            }
+            if let Some(php) = php.filter(|php| menu.project && menu.default != Some(&php.name)) {
+                if ui
+                    .button(format!("Сделать {} версией по умолчанию", php.version))
+                    .on_hover_text("Для проектов без своего выбора и без composer.json")
+                    .clicked()
+                {
+                    action = Some(TermAction::DefaultPhp(php.name.clone()));
+                    ui.close_menu();
+                }
+            }
+            if let Some(php) = php.filter(|php| php.needs_ini()) {
+                ui.colored_label(
+                    Color32::from_rgb(230, 170, 90),
+                    "Нет php.ini: расширения (openssl, mbstring, pdo…) выключены.",
+                );
+                if ui
+                    .button(format!("Создать php.ini для {}", php.name))
+                    .clicked()
+                {
+                    action = Some(TermAction::MakeIni(php.name.clone()));
+                    ui.close_menu();
+                }
+            }
+        }
+        ui.separator();
+        match &tools.composer {
+            Some(phar) => {
+                ui.label("Composer: есть")
+                    .on_hover_text(phar.display().to_string());
+            }
+            None if menu.downloading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Скачиваю Composer…");
+                });
+            }
+            None => {
+                ui.label("Composer: нет");
+                if ui
+                    .button("Скачать Composer")
+                    .on_hover_text(
+                        "Последняя стабильная версия с getcomposer.org в tools/composer. \
+                         Или положите туда composer.phar сами.",
+                    )
+                    .clicked()
+                {
+                    action = Some(TermAction::DownloadComposer);
+                    ui.close_menu();
+                }
+            }
+        }
+        if !tools.others.is_empty() {
+            let names: Vec<&str> = tools.others.iter().map(|(name, _)| name.as_str()).collect();
+            ui.label(format!("Ещё в PATH: {}", names.join(", ")));
+        }
+        ui.separator();
+        if ui
+            .button("Открыть папку tools")
+            .on_hover_text(dir.display().to_string())
+            .clicked()
+        {
+            action = Some(TermAction::OpenTools);
+            ui.close_menu();
+        }
+        if ui
+            .button("Найти заново")
+            .on_hover_text("После того как что-то положили в tools")
+            .clicked()
+        {
+            action = Some(TermAction::Rescan);
+            ui.close_menu();
+        }
+    });
+    response
+        .response
+        .on_hover_text("PHP, Composer и программы из папки tools");
     action
 }
 
@@ -109,6 +313,20 @@ pub fn show_terminal(
     );
 
     if response.has_focus() {
+        // The shell owns arrows (history, the line), Tab (completion) and
+        // Esc (clear the line); without this claim egui moves the focus to
+        // the next button (the PHP menu) on an arrow key.
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    tab: true,
+                    escape: true,
+                },
+            );
+        });
         if let Some(pty) = session {
             send_keys(ui, pty);
         }
@@ -142,7 +360,6 @@ fn paint_screen(
             let mut end = col + 1;
             let fg = cell_fg(cell);
             let bg = cell_bg(cell);
-            let mut text = cell.contents();
             if cell.is_wide() {
                 end += 1;
             }
@@ -156,7 +373,6 @@ fn paint_screen(
                 if cell_fg(next) != fg || cell_bg(next) != bg {
                     break;
                 }
-                text.push_str(&next.contents());
                 end += 1;
             }
             let x = rect.min.x + col as f32 * char_w;
@@ -168,8 +384,27 @@ fn paint_screen(
             if bg != TERM_BG {
                 painter.rect_filled(run, 0.0, bg);
             }
-            if text.chars().any(|ch| ch != ' ') {
-                painter.text(run.min, egui::Align2::LEFT_TOP, text, font.clone(), fg);
+            // Each character in its own cell: drawn as one string, the
+            // font's own advances (rounded to pixels, wider Cyrillic) drift
+            // from the grid the cursor and ConPTY count in.
+            let mut at = col;
+            while at < end {
+                let Some(cell) = screen.cell(row, at) else {
+                    break;
+                };
+                let width = if cell.is_wide() { 2 } else { 1 };
+                let glyph = cell.contents();
+                if !glyph.is_empty() && glyph != " " {
+                    let cell_x = rect.min.x + at as f32 * char_w;
+                    painter.text(
+                        Pos2::new(cell_x, y),
+                        egui::Align2::LEFT_TOP,
+                        glyph,
+                        font.clone(),
+                        fg,
+                    );
+                }
+                at += width;
             }
             col = end;
         }

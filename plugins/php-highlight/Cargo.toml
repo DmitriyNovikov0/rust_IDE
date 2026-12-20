@@ -11,5 +11,5 @@ name = "php_highlight"
 crate-type = ["cdylib"]
 
 [dependencies]
-highlight = { path = "../../highlight" }
+highlight = { path = "../../highlight", features = ["embedded"] }
 plugin-api = { path = "../../plugin-api" }

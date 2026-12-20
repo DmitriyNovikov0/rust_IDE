@@ -159,7 +159,7 @@ impl LspClient {
         root: &Path,
         wake: Waker,
     ) -> Result<Self, String> {
-        let mut command = Command::new(program);
+        let mut command = crate::tools::command(program);
         command
             .args(args)
             .current_dir(root)

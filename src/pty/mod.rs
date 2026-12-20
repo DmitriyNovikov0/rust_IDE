@@ -3,4 +3,4 @@
 
 mod session;
 
-pub use session::PtySession;
+pub use session::{log_path, PtySession};

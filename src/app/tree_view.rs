@@ -28,6 +28,7 @@ pub enum TreeAction {
     NewFile(PathBuf),
     /// New folder in this folder.
     NewFolder(PathBuf),
+    NewPhpClass(PathBuf),
     Rename(PathBuf),
     Delete(PathBuf),
     CopyPath(PathBuf),
@@ -261,6 +262,11 @@ fn context_menu(
         if kind != MenuFor::File {
             pick(ui, "Создать файл…", TreeAction::NewFile(path.clone()));
             pick(ui, "Создать папку…", TreeAction::NewFolder(path.clone()));
+            pick(
+                ui,
+                "Создать PHP-класс…",
+                TreeAction::NewPhpClass(path.clone()),
+            );
             ui.separator();
         }
         if kind != MenuFor::Root {

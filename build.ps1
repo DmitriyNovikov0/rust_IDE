@@ -56,7 +56,7 @@ $PhpantomVersion = '1.1.0'
 $PhpantomMinRust = [version]'1.99'
 
 # Имена каталогов, которые не обходим (на любом уровне вложенности).
-$ExcludedDirNames = @('target', '.git', 'servers', 'languages', 'modules')
+$ExcludedDirNames = @('target', '.git', 'servers', 'languages', 'modules', 'tools')
 
 # Префиксы каталогов верхнего уровня, которые не обходим (резервные копии).
 $ExcludedDirPrefixes = @('_backup')
@@ -271,6 +271,54 @@ function Ensure-LanguageServer {
     Write-Host "  phpantom_lsp.exe -> $exe" -ForegroundColor Gray
 }
 
+function Ensure-ConPty {
+    # Свежий ConPTY от Microsoft (conpty.dll и OpenConsole.exe) рядом с
+    # rust-ide.exe: portable-pty берёт его вместо встроенного в Windows 10,
+    # у которого курсор в терминале съезжает на русском тексте. Один раз
+    # скачивается с NuGet; без сети — предупреждение, терминал работает
+    # на встроенном.
+    $releaseDir = Join-Path $ProjectRoot 'target\release'
+    $dll    = Join-Path $releaseDir 'conpty.dll'
+    $host_  = Join-Path $releaseDir 'OpenConsole.exe'
+    $marker = Join-Path $releaseDir 'conpty.version'
+    if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $host_) -and (Test-Path -LiteralPath $marker)) {
+        Write-Host "ConPTY для терминала уже на месте ($((Get-Content -LiteralPath $marker -Raw).Trim()))." -ForegroundColor Gray
+        return
+    }
+    Write-Step "ConPTY для терминала (Microsoft.Windows.Console.ConPTY с NuGet)..."
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $feed = 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty'
+        $versions = (Invoke-RestMethod -Uri "$feed/index.json" -UseBasicParsing).versions |
+            Where-Object { $_ -notmatch '-' }
+        $version = $versions | Select-Object -Last 1
+        if (-not $version) { throw 'на NuGet нет стабильной версии' }
+        $work = Join-Path $ProjectRoot 'target\conpty'
+        if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $work | Out-Null
+        $zip = Join-Path $work 'conpty.zip'
+        Invoke-WebRequest -Uri "$feed/$version/microsoft.windows.console.conpty.$version.nupkg" -OutFile $zip -UseBasicParsing
+        Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $work 'pkg') -Force
+        $pkg = Join-Path $work 'pkg'
+        $pick = {
+            param([string]$Name)
+            Get-ChildItem -LiteralPath $pkg -Recurse -File -Filter $Name |
+                Where-Object { $_.FullName -match '(\\|-)x64(\\|$)' } |
+                Select-Object -First 1
+        }
+        $foundDll  = & $pick 'conpty.dll'
+        $foundHost = & $pick 'OpenConsole.exe'
+        if (-not $foundDll -or -not $foundHost) { throw 'в пакете нет x64 conpty.dll или OpenConsole.exe' }
+        New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+        Copy-Item -LiteralPath $foundDll.FullName -Destination $dll -Force
+        Copy-Item -LiteralPath $foundHost.FullName -Destination $host_ -Force
+        Set-Content -LiteralPath $marker -Value $version -Encoding ASCII
+        Write-Host "  conpty.dll и OpenConsole.exe $version -> $releaseDir" -ForegroundColor Gray
+    } catch {
+        Write-Host "ConPTY не скачан ($($_.Exception.Message)). Терминал будет на встроенном в Windows." -ForegroundColor Yellow
+    }
+}
+
 function Get-TextHash([string[]]$Paths) {
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -349,6 +397,9 @@ if ($Init) {
 # Сервер собирается независимо от того, менялись ли исходники IDE.
 if (-not $DryRun -and -not $SkipServer) {
     Ensure-LanguageServer
+}
+if (-not $DryRun) {
+    Ensure-ConPty
 }
 if (-not $DryRun -and -not $SkipLanguages) {
     Write-Step "Языковые пакеты..."

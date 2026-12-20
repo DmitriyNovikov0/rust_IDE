@@ -72,12 +72,33 @@ pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
     }
-    std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
         .map_err(|err| format!("{}: {err}", pretty_path(&path)))?;
+    let template = template_for(&path);
+    if !template.is_empty() {
+        use std::io::Write;
+        file.write_all(template.as_bytes())
+            .map_err(|err| format!("{}: {err}", pretty_path(&path)))?;
+    }
     Ok(path)
+}
+
+/// What a new file starts with, as PhpStorm's file templates: a PHP file
+/// opens with `<?php`; a Blade view is HTML and starts empty.
+pub fn template_for(path: &Path) -> &'static str {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    if name.ends_with(".php") && !name.ends_with(".blade.php") {
+        "<?php\n\n"
+    } else {
+        ""
+    }
 }
 
 /// Creates the folder `dir/name` and any missing parents.
@@ -357,6 +378,23 @@ mod trash {
 mod tests {
     use super::{create_dir, create_file, pretty_path, relative_path, rename, validate_name};
     use std::fs;
+
+    #[test]
+    fn a_new_php_file_starts_with_the_php_tag() {
+        let dir = std::env::temp_dir().join(format!("ide-template-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let read = |name: &str| fs::read_to_string(create_file(&dir, name).unwrap()).unwrap();
+        assert_eq!(read("app/Http/Controllers/UserController.php"), "<?php\n\n");
+        assert_eq!(read("Upper.PHP"), "<?php\n\n");
+        assert_eq!(
+            read("resources/views/home.blade.php"),
+            "",
+            "a Blade view is HTML"
+        );
+        assert_eq!(read("notes.md"), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
     use std::path::Path;
 
     fn scratch(name: &str) -> std::path::PathBuf {

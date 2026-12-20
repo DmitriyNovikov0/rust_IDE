@@ -3,7 +3,9 @@
 //! A package is a folder `languages/<id>/` with:
 //! - `package.json`: name, file extensions, comment tokens, language server;
 //! - the grammar library (`grammar.dll`, `grammar.so`, `grammar.dylib`);
-//! - `highlights.scm`: the tree-sitter query that colors the text.
+//! - `highlights.scm`: the tree-sitter query that colors the text;
+//! - `injections.scm` (optional): pieces in other languages, such as
+//!   JavaScript in `<script>`, colored by those languages' packages.
 //!
 //! The grammar library exports one function that returns the tree-sitter
 //! language. By default it is `ide_language`; a grammar built with the
@@ -49,6 +51,8 @@ pub struct Package {
     /// `None` when the grammar did not load; `grammar_error` says why.
     pub language: Option<Language>,
     pub highlights: String,
+    /// Empty when the package has no `injections.scm`.
+    pub injections: String,
     pub grammar_error: Option<String>,
 }
 
@@ -304,6 +308,8 @@ fn read_package(dir: &Path) -> Result<Package, String> {
 
     let highlights_file = json["highlights"].as_str().unwrap_or("highlights.scm");
     let highlights = std::fs::read_to_string(dir.join(highlights_file)).unwrap_or_default();
+    let injections_file = json["injections"].as_str().unwrap_or("injections.scm");
+    let injections = std::fs::read_to_string(dir.join(injections_file)).unwrap_or_default();
 
     let grammar = &json["grammar"];
     let file = grammar["file"].as_str().unwrap_or("grammar");
@@ -325,6 +331,7 @@ fn read_package(dir: &Path) -> Result<Package, String> {
         server,
         language,
         highlights,
+        injections,
         grammar_error,
     })
 }

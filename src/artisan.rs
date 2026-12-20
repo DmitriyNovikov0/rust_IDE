@@ -3,7 +3,7 @@
 //! to run one.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
 use std::sync::mpsc::{channel, Receiver};
 
 use serde_json::Value;
@@ -139,7 +139,7 @@ impl ListLoader {
 }
 
 fn load(root: &Path) -> Result<Vec<ArtisanCommand>, String> {
-    let mut command = Command::new("php");
+    let mut command = crate::tools::command("php");
     command
         .args(["artisan", "list", "--format=json", "--no-ansi"])
         .current_dir(root);
