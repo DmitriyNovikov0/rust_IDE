@@ -220,10 +220,12 @@ pub fn show_diff(ctx: &egui::Context, view: &mut DiffView) -> DiffAction {
     let mut action = DiffAction::None;
     let title = format!("Изменения: {}", view.title);
     let viewport = egui::ViewportId::from_hash_of("diff-viewport");
-    let builder = egui::ViewportBuilder::default()
-        .with_title(title.clone())
-        .with_inner_size([1100.0, 700.0])
-        .with_min_inner_size([500.0, 300.0]);
+    let builder = crate::with_icon(
+        egui::ViewportBuilder::default()
+            .with_title(title.clone())
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([500.0, 300.0]),
+    );
     ctx.show_viewport_immediate(viewport, builder, |ctx, class| {
         if class == egui::ViewportClass::Embedded {
             let mut open = true;

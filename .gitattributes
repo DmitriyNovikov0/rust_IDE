@@ -1,2 +1,7 @@
+# Line endings are normalized in the repository; PowerShell 5 and cmd
+# want CRLF in the working copy.
+* text=auto
 *.ps1 text eol=crlf
 *.bat text eol=crlf
+*.png binary
+*.ico binary

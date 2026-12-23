@@ -6,6 +6,8 @@
     Считает SHA-256 исходников в `.build-state.json`.
     Каталоги `target` и `.git`, а также готовые копии
     `plugins\php_syntax.dll` и `plugins\php_highlight.dll` в хеш не входят.
+    После сборки make-shortcut.ps1 обновляет ярлык «Rust-IDE PHP» на
+    рабочем столе.
     Если исходники изменились (или передан -ForceAll), запускает
     `cargo build --release` в каталоге проекта. Плагины в `plugins` кладёт
     сам `build.rs`; скрипт только проверяет, что обе DLL на месте.
@@ -56,7 +58,7 @@ $PhpantomVersion = '1.1.0'
 $PhpantomMinRust = [version]'1.99'
 
 # Имена каталогов, которые не обходим (на любом уровне вложенности).
-$ExcludedDirNames = @('target', '.git', 'servers', 'languages', 'modules', 'tools')
+$ExcludedDirNames = @('target', '.git', 'servers', 'languages', 'modules', 'tools', 'dist')
 
 # Префиксы каталогов верхнего уровня, которые не обходим (резервные копии).
 $ExcludedDirPrefixes = @('_backup')
@@ -100,6 +102,11 @@ function Should-ExcludeDir([string]$RelUnixPath) {
 }
 
 function Should-ExcludeFile([string]$RelUnixPath) {
+    # Архивы (готовые релизы, резервные копии) — не исходники, а хешировать
+    # гигабайтный архив при каждой сборке долго.
+    if ($RelUnixPath -match '\.(zip|rar|7z)$') {
+        return $true
+    }
     # Старые копии плагинов, отодвинутые build.rs, пока IDE была запущена.
     if ($RelUnixPath -like 'plugins/*.locked-*') {
         return $true
@@ -477,6 +484,9 @@ try {
 
 Write-Step "Проверка плагинов в plugins..."
 Assert-PluginDlls
+
+Write-Step "Ярлык Rust-IDE PHP..."
+& (Join-Path $ProjectRoot 'make-shortcut.ps1')
 
 Save-State $currentFiles
 Write-Host ""

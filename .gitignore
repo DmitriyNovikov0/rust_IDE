@@ -12,3 +12,7 @@
 *.zip
 # PHP, Composer, Node… for the terminal (see README)
 /tools/
+*.rar
+*.7z
+# Ready archives made by package.ps1 (they go to GitHub Releases)
+/dist/

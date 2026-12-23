@@ -247,11 +247,13 @@ pub fn show_search(
     } else {
         egui::WindowLevel::Normal
     };
-    let builder = egui::ViewportBuilder::default()
-        .with_title(title)
-        .with_inner_size([820.0, 620.0])
-        .with_min_inner_size([480.0, 320.0])
-        .with_window_level(level);
+    let builder = crate::with_icon(
+        egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([820.0, 620.0])
+            .with_min_inner_size([480.0, 320.0])
+            .with_window_level(level),
+    );
     ctx.show_viewport_immediate(viewport, builder, |ctx, class| {
         if class == egui::ViewportClass::Embedded {
             let mut open = true;
